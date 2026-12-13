@@ -55,6 +55,62 @@ export function parseBank(buffer) {
 
 const cache = new Map()
 
+/**
+ * 从现有字形库生成「描边版」：每个位图向外扩 thickness 像素
+ *
+ * 装备标题是加粗+描边的艺术字，笔画比正文粗一圈；用外扩后的位图去匹配，
+ * 就不需要为标题单独维护一份 .bin。
+ */
+export function buildOutlinedBank(bank, thickness = 1) {
+  if (!bank || thickness <= 0) return null
+  const exact = new Map()
+  const bySize = new Map()
+  let maxWidth = 0
+
+  for (const [key, ch] of bank.exact) {
+    const sep = key.indexOf(':')
+    if (sep < 0) continue
+    const [w, h] = key.slice(0, sep).split('x').map(Number)
+    const rows = Buffer.from(key.slice(sep + 1), 'base64')
+    const nw = w + thickness * 2
+    const nh = h + thickness * 2
+    if (nw > 16 || nh > 16) continue
+
+    const out = Buffer.alloc(nh * 2)
+    for (let y = 0; y < nh; y++) {
+      let bits = 0
+      for (let x = 0; x < nw; x++) {
+        let on = false
+        for (let dy = -thickness; dy <= thickness && !on; dy++) {
+          const sy = y - thickness - dy
+          if (sy < 0 || sy >= h) continue
+          const rowBits = rows.readUInt16LE(sy * 2)
+          for (let dx = -thickness; dx <= thickness && !on; dx++) {
+            const sx = x - thickness - dx
+            if (sx < 0 || sx >= w) continue
+            if (rowBits & (1 << (w - 1 - sx))) on = true
+          }
+        }
+        if (on) bits |= 1 << (nw - 1 - x)
+      }
+      out.writeUInt16LE(bits, y * 2)
+    }
+
+    const sizeKey = `${nw}x${nh}`
+    const nkey = `${sizeKey}:${out.toString('base64')}`
+    if (!exact.has(nkey)) exact.set(nkey, ch)
+    let list = bySize.get(sizeKey)
+    if (!list) {
+      list = []
+      bySize.set(sizeKey, list)
+    }
+    list.push({ ch, rows: out })
+    if (nw > maxWidth) maxWidth = nw
+  }
+
+  return { version: bank.version, px: bank.px, count: bank.count, exact, bySize, maxWidth }
+}
+
 /** 读入（并缓存）字形库；文件不存在时返回 null */
 export function loadBank(file) {
   try {

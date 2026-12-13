@@ -17,6 +17,10 @@ const defaultConfig = {
   },
   output: {
     maxChars: 800,
+    // 是否把「当前 / 强化满」的对比结果画成图片发送；false 则用文字
+    image: true,
+    // 出图放大倍数（整数，1 = 原始点阵大小）
+    imageScale: 2,
   },
   glyph: {
     enable: true,
@@ -27,8 +31,11 @@ const defaultConfig = {
     minAffixLineRatio: 0.5,
     // 截图带了面板外的 UI 时，自动找「文字面板」区域再识别
     autoCrop: true,
-    // 字形库认不出时是否回落到 OCR；默认关闭（OCR 精度差，宁可提示没认出）
-    ocrFallback: false,
+  },
+  ocr: {
+    // 字形库认不出时是否回落到 OCR。默认关闭：OCR 精度差，宁可提示没认出。
+    // 需要先在插件目录装 tesseract.js。
+    enable: false,
   },
   affix: {
     enable: true,

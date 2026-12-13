@@ -4,7 +4,7 @@ import { decodeAny, prepare } from './ImagePrep.js'
 import { recognize, assertNotCancelled, isCancelled } from './OcrEngine.js'
 import { cleanupLines } from './TextCleaner.js'
 import { configuredDictionary, fuseAffixes, parseAffixLines } from './Affix.js'
-import { decodeImage, detectTextRegions, loadBank, loadVariants, applyVariants } from './GlyphBank.js'
+import { decodeImage, detectTextRegions, loadBank, loadVariants, applyVariants, buildOutlinedBank } from './GlyphBank.js'
 import { pluginRoot } from '../model/path.js'
 
 /**
@@ -12,8 +12,8 @@ import { pluginRoot } from '../model/path.js'
  *
  * 插件命令与 tools/dataset.mjs 都走这里，保证「评估的东西」和「线上跑的东西」是同一套逻辑。
  *
- * OCR 只作为最后手段：glyph.ocrFallback 默认关闭，字形库认不出就直接返回空结果，
- * 由命令给出「没认出词条」的提示，而不是抛「OCR 不可用」。
+ * OCR 只作为最后手段：`ocr.enable` 默认关闭（旧配置里的 `glyph.ocrFallback` 仍然兼容），
+ * 字形库认不出就直接返回空结果，由命令给出「没认出词条」的提示，而不是抛「OCR 不可用」。
  *
  * 传了 options.signal 时，超时（abort）会在这里尽早退出：
  * 已经没人等的结果没必要把后面的几轮 OCR 跑完。
@@ -24,14 +24,16 @@ import { pluginRoot } from '../model/path.js'
  * @returns {Promise<{source:'glyph'|'ocr', prep:object, main:object, lines:string[], affixes:object[], coverage?:number}>}
  */
 export async function analyze(buffer, cfg = Config.get(), options = {}) {
+  // OCR 兜底开关：顶层 ocr.enable 优先，兼容旧配置 glyph.ocrFallback
+  const ocrEnabled = cfg.ocr?.enable === true || cfg.glyph?.ocrFallback === true
   if (options.glyph !== false) {
     const glyph = await tryGlyph(buffer, cfg, options)
     if (glyph) {
       // 没认出词条、又不允许 OCR 时，直接把字形库的结果交回去（避免无谓的 OCR）
-      if (!options.affix || glyph.affixes.length || cfg.glyph?.ocrFallback !== true) return glyph
+      if (!options.affix || glyph.affixes.length || !ocrEnabled) return glyph
     }
     assertNotCancelled(options.signal)
-    if (cfg.glyph?.ocrFallback !== true) {
+    if (!ocrEnabled) {
       return { source: 'glyph', coverage: 0, prep: { scale: 1, changed: false, note: '' }, main: { text: '', lines: [] }, lines: [], affixes: [] }
     }
   }
@@ -162,7 +164,67 @@ async function tryGlyph(buffer, cfg, options = {}) {
     },
     lines: lines.filter((line) => line.trim()),
     affixes,
+    title: extractTitle(image, region, banks, cfg),
   }
+}
+
+let titleBanksCache = { banks: null, titleBanks: null }
+
+/** 标题是加粗+描边的艺术字：在原库基础上补一份「描边版」，不用单独维护 .bin */
+function getTitleBanks(banks) {
+  if (titleBanksCache.banks === banks) return titleBanksCache.titleBanks
+  const outlined = banks.map((bank) => buildOutlinedBank(bank, 1)).filter(Boolean)
+  titleBanksCache = { banks, titleBanks: outlined.length ? [...banks, ...outlined] : banks }
+  return titleBanksCache.titleBanks
+}
+
+/**
+ * 单独解一遍标题（装备名）
+ *
+ * 标题行常和右上角的徽标/边框粘在一起，整图按行切时会被并进一大块而丢掉；
+ * 这里只取面板顶部的窄条重新解码，标题就能干净地切出来。
+ */
+function extractTitle(image, region, banks, cfg) {
+  const { width, height, data } = image
+  const x0 = Math.max(0, region?.x0 ?? 0)
+  const x1 = Math.min(width - 1, region?.x1 ?? width - 1)
+  if (x1 - x0 < 8) return ''
+
+  const regionWidth = x1 - x0 + 1
+  let top = -1
+  for (let y = 0; y < Math.min(height, 300) && top < 0; y++) {
+    let ink = 0
+    let runs = 0
+    let prev = 0
+    for (let x = x0; x <= x1; x++) {
+      const i = (y * width + x) * 4
+      const on = 255 - Math.min(data[i], data[i + 1], data[i + 2]) > 40 ? 1 : 0
+      if (on) {
+        ink++
+        if (!prev) runs++
+      }
+      prev = on
+    }
+    // 标题行的特征：若干段分开的墨迹；整行一条线的是边框/横幅，几粒的是噪点
+    if (ink >= 6 && runs >= 4 && ink < regionWidth * 0.5) top = y
+  }
+  if (top < 0) return ''
+
+  const start = Math.max(0, top - 2)
+  const stripHeight = Math.min(16, height - start)
+  if (stripHeight < 8) return ''
+  const strip = { width, height: stripHeight, data: data.subarray(start * width * 4, (start + stripHeight) * width * 4) }
+
+  try {
+    const decoded = decodeImage(strip, getTitleBanks(banks), { ...(cfg.glyph || {}), crop: { x0, x1 } })
+    for (const line of decoded.lines) {
+      const text = polishGlyphText(line.text)
+      if (/[\u3400-\u9fffA-Za-z]/.test(text)) return text
+    }
+  } catch {
+    /* 标题解不出来不影响主流程 */
+  }
+  return ''
 }
 
 /**

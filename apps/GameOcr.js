@@ -7,32 +7,42 @@ import plugin from '../../../lib/plugins/plugin.js'
 import Config from '../components/Config.js'
 import { analyze } from '../components/Analyzer.js'
 import { normalizeName } from '../components/Affix.js'
+import { loadReinforce, pickDungeon, resolveGrowth, reinforceAffixes } from '../components/Reinforce.js'
+import { decodeAny } from '../components/ImagePrep.js'
+import { renderCompare } from '../components/ImageRender.js'
 
 /* ================================================================== *
  * 指令表
  *
  * 所有指令都在这里：正则、处理函数、说明。
- * 只有两条：识图（识别词条）、综合计算（识别 + 加权求和）。
+ * 只有一条：综合计算（识别词条 + 按权重求和，并给出强化满对比）。
  * 格式参照 my-plugin：可选的 / 或 # 前缀。
+ * 指令后面可以带副本名，例如「#综合计算 伊卡洛斯」，用于估算强化满数值。
  * ================================================================== */
 
 const COMMANDS = [
   {
-    title: '识图',
-    desc: '识别截图里的装备词条（只输出 Lv. 开头的行）',
-    fnc: 'ocr',
-    reg: /^(?:\/|#)?识图$/,
-  },
-  {
     title: '综合计算',
     desc: '识别词条并按权重求和，得出装备综合数值',
     fnc: 'score',
-    reg: /^(?:\/|#)?综合计算$/,
+    reg: /^(?:\/|#)?综合计算(?:\s+\S.*)?$/,
   },
 ]
 
+/** 从指令后面取出副本名（没有就返回空串） */
+function dungeonHint(msg, keyword) {
+  const match = String(msg || '')
+    .trim()
+    .match(new RegExp(`^(?:\\/|#)?${keyword}\\s+(.+)$`))
+  return match ? match[1].trim() : ''
+}
+
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024
 const MAX_CHUNKS = 3
+
+/** 配了副本但没匹配上时给一句提示 */
+const NO_DUNGEON_TIP =
+  '提示：没匹配到副本，可在指令后带副本名（如「#综合计算 伊卡洛斯」），或在 config/reinforce.yaml 里配 defaultDungeon。'
 
 export class GameOcr extends plugin {
   constructor() {
@@ -44,49 +54,6 @@ export class GameOcr extends plugin {
       // log: false —— 正常处理不刷屏，只有出错才写日志
       rule: COMMANDS.map(({ reg, fnc, desc }) => ({ reg, fnc, desc, log: false })),
     })
-  }
-
-  /* ================================================================ *
-   * 识图：只输出 Lv. 开头的词条
-   * ================================================================ */
-
-  async ocr(e) {
-    const cfg = Config.get()
-    if (!cfg.enable) return false
-
-    const images = await this.collectImages(e)
-    if (!images.length) {
-      return this.reply(
-        ['没有找到图片。', '', '用法：发送装备截图并附上「#识图」，或引用一张图片再发命令。'].join('\n'),
-      )
-    }
-
-    try {
-      const { buffer } = await this.loadImage(images[0])
-      const passes = cfg.affix?.fusion ? 4 : 2
-      const analysis = await this.withTimeout(
-        (signal) => analyze(buffer, cfg, { affix: true, signal }),
-        Number(cfg.timeout || 60000) * passes,
-      )
-
-      if (!analysis.affixes.length) {
-        return this.reply(
-          [
-            '没有识别到形如「Lv.2 力量/魔力 +13801 [69%]」的词条行。',
-            '',
-            '可以试试：',
-            '1. 只截图装备面板，四周不要留太多无关画面',
-            '2. 尽量发送原图（聊天软件压缩过渡的图会掉精度）',
-          ].join('\n'),
-        )
-      }
-
-      const body = analysis.affixes.map((item, index) => `${index + 1}. ${item.text}`).join('\n')
-      return this.replyChunks(`识别到 ${analysis.affixes.length} 条词条：\n${body}`)
-    } catch (err) {
-      logger?.error(`[latale-ocr] 识别失败：${err?.stack || err}`)
-      return this.reply(`识别失败：${err?.message || err}\n可以查看日志了解详情。`)
-    }
   }
 
   /* ================================================================ *
@@ -118,13 +85,63 @@ export class GameOcr extends plugin {
 
       const weights = loadWeights()
       const result = scoreAffixes(analysis.affixes, weights)
-      const lines = result.items.map((item, index) => {
-        const value = item.counted ? `${item.value} × ${item.weight} = ${item.contribution}` : '无数值'
-        return `${index + 1}. ${item.text}   ${value}`
+
+      const rule = loadReinforce()
+      const dungeon = pickDungeon(rule, {
+        hint: dungeonHint(e.msg, '综合计算'),
+        title: analysis.title || '',
       })
 
+      if (!dungeon) {
+        const lines = result.items.map((item, index) => {
+          const value = item.counted ? formulaText(item) : '无数值'
+          return `${index + 1}. ${item.text}   ${value}`
+        })
+        const tail = rule.dungeons.length ? ['', NO_DUNGEON_TIP] : []
+        return this.replyChunks(
+          [`识别到 ${result.count} 条词条，综合数值：${result.total}`, '', ...lines, ...tail].join('\n'),
+        )
+      }
+
+      const target = resolveGrowth(dungeon, analysis.title || '')
+      const full = reinforceAffixes(analysis.affixes, target)
+      const fullResult = scoreAffixes(full.affixes, weights)
+
+      // 计算明细：数值×权重=贡献
+      const formula = (item) => (item.counted ? formulaText(item) : '无数值')
+      const extras = {
+        current: result.items.map(formula),
+        reinforced: fullResult.items.map(formula),
+      }
+      const png =
+        cfg.output?.image === false
+          ? null
+          : await this.renderPairs(
+              buffer,
+              analysis,
+              full,
+              {
+                currentTotal: result.total,
+                reinforcedTotal: fullResult.total,
+              },
+              extras,
+            )
+      if (png && global.segment?.image) return this.reply(global.segment.image(png))
+
+      const currentBody = result.items.map((item, index) => `${index + 1}. ${item.text}   ${formula(item)}`)
+      const fullBody = fullResult.items.map((item, index) => `${index + 1}. ${item.text}   ${formula(item)}`)
+
       return this.replyChunks(
-        [`识别到 ${result.count} 条词条，综合数值：${result.total}`, '', ...lines].join('\n'),
+        [
+          `识别到 ${result.count} 条词条（${target.name}${target.label ? ` · ${target.label}` : ''} · 满级 Lv.${full.maxLevel}）`,
+          `综合数值：当前 ${result.total} → 强化满 ${fullResult.total}`,
+          '',
+          '当前：',
+          ...currentBody,
+          '',
+          '强化满：',
+          ...fullBody,
+        ].join('\n'),
       )
     } catch (err) {
       logger?.error(`[latale-ocr] 综合计算出错：${err?.stack || err}`)
@@ -135,6 +152,49 @@ export class GameOcr extends plugin {
   /* ================================================================ *
    * 输出辅助
    * ================================================================ */
+
+  /**
+   * 把「当前 / 强化满」画成一张对比图
+   * 两列都用同一套点阵字重绘，字距统一；没有字形数据或失败时返回 null，由调用方退回文本。
+   * totals 传了 currentTotal / reinforcedTotal 时，会写进两列表头的括号里。
+   */
+  async renderPairs(buffer, analysis, full, totals = {}, extras = {}) {
+    try {
+      const lines = analysis.glyph?.lines
+      if (!lines?.length) return null
+      const image = await decodeAny(buffer)
+      if (!image) return null
+
+      // 词条列表和字形行按顺序对应；优先按「数值」精确匹配，匹配不到再用顺序
+      const lvLines = lines.filter((line) => /Lv\.[\d]/.test(line.text))
+      const normalize = (text) => String(text).replace(/％/g, '%').replace(/\s/g, '')
+      const pickLine = (item, index) => {
+        const want = normalize(item.value || '')
+        if (want.length > 1) {
+          const hit = lvLines.find((line) => normalize(line.text).includes(want))
+          if (hit) return hit
+        }
+        return lvLines[index] || null
+      }
+
+      const pairs = analysis.affixes.map((item, index) => {
+        const reinforced = full.affixes[index]
+        return {
+          line: pickLine(item, index),
+          current: item.text,
+          reinforced: reinforced.text,
+          currentExtra: extras.current?.[index] || '',
+          reinforcedExtra: extras.reinforced?.[index] || '',
+          bracketValue: reinforced.bracket?.value ?? null,
+        }
+      })
+
+      return renderCompare({ image, pairs, scale: Config.get().output?.imageScale ?? 2, ...totals })
+    } catch (err) {
+      logger?.warn?.(`[latale-ocr] 生成对比图失败：${err?.message || err}`)
+      return null
+    }
+  }
 
   /** 按长度分条发送，避免超长消息被平台截断 */
   async replyChunks(text) {
@@ -276,19 +336,37 @@ function ensureWeights() {
   return file
 }
 
-/** 读权重表：{ default, map: Map<归一化词条名, 权重> }；带 % 的键是百分比专用 */
+/**
+ * 解析一项权重：
+ * - 数字（0.00377）→ 乘算：数值 × 0.00377
+ * - 以 / 开头（/265.25）→ 除算：数值 ÷ 265.25（适合权重很小的词条，显示更短）
+ */
+function parseWeight(raw) {
+  if (typeof raw === 'string') {
+    const match = raw.trim().match(/^[/÷]\s*(\d+(?:\.\d+)?)$/)
+    if (match) {
+      const num = Number(match[1])
+      if (num > 0) return { op: 'div', n: num }
+      return null
+    }
+  }
+  const num = Number(raw)
+  return Number.isFinite(num) ? { op: 'mul', n: num } : null
+}
+
+/** 读权重表：{ default, map: Map<归一化词条名, {op, n}> }；带 % 的键是百分比专用 */
 function loadWeights() {
   // 默认权重只认权重表里的 default，config.yaml 不再重复配置
-  const result = { default: 1, map: new Map() }
+  const result = { default: { op: 'mul', n: 1 }, map: new Map() }
   try {
     const file = ensureWeights()
     if (!fsSync.existsSync(file)) return result
     const parsed = YAML.parse(fsSync.readFileSync(file, 'utf-8')) || {}
-    const defaultWeight = Number(parsed.default)
-    if (Number.isFinite(defaultWeight)) result.default = defaultWeight
+    const defaultWeight = parseWeight(parsed.default)
+    if (defaultWeight) result.default = defaultWeight
     for (const [name, weight] of Object.entries(parsed.weights || {})) {
-      const num = Number(weight)
-      if (Number.isFinite(num)) result.map.set(normalizeName(name), num)
+      const term = parseWeight(weight)
+      if (term) result.map.set(normalizeName(name), term)
     }
   } catch (err) {
     logger?.warn?.(`[latale-ocr] 读取权重表失败：${err?.message || err}`)
@@ -297,9 +375,10 @@ function loadWeights() {
 }
 
 /**
- * 取某条词条的权重
+ * 取某条词条的计算方式
  * - 带 % 的数值：先找「名称%」，再找「名称」，最后 default
  * - 固定值：只找「名称」，再 default
+ * @returns {{op:'mul'|'div', n:number}}
  */
 function weightOf(weights, name, isPercent) {
   const key = normalizeName(name)
@@ -314,7 +393,13 @@ function numericValue(value) {
   return match ? Number(match[0]) : null
 }
 
-/** 综合数值 = Σ(词条数值 × 权重) */
+/** 计算明细：数值×权重=贡献，或 数值÷除数=贡献 */
+function formulaText(item) {
+  if (!item.counted) return '无数值'
+  return `${item.value}${item.op === 'div' ? '÷' : '×'}${item.weight}=${item.contribution}`
+}
+
+/** 综合数值 = Σ(词条数值 × 权重) 或 Σ(词条数值 ÷ 除数) */
 function scoreAffixes(affixes, weights) {
   const items = []
   let total = 0
@@ -324,15 +409,15 @@ function scoreAffixes(affixes, weights) {
   for (const affix of affixes) {
     const value = numericValue(affix.value)
     const isPercent = String(affix.value ?? '').includes('%')
-    const weight = weightOf(weights, affix.name, isPercent)
+    const term = weightOf(weights, affix.name, isPercent)
     if (value === null) {
-      items.push({ ...affix, value: null, weight, contribution: 0, counted: false })
+      items.push({ ...affix, value: null, weight: term.n, op: term.op, contribution: 0, counted: false })
       continue
     }
-    const contribution = round2(value * weight)
+    const contribution = round2(term.op === 'div' ? value / term.n : value * term.n)
     total = round2(total + contribution)
     scored++
-    items.push({ ...affix, value, weight, contribution, counted: true })
+    items.push({ ...affix, value, weight: term.n, op: term.op, contribution, counted: true })
   }
 
   return { items, total, scored, count: affixes.length }
