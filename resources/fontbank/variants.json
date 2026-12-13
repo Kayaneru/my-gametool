@@ -1,0 +1,16 @@
+[
+ {
+  "ch": ".",
+  "w": 5,
+  "h": 1,
+  "bits": "AMg=",
+  "note": "部分面板把句点渲染成 5×1 短横"
+ },
+ {
+  "ch": "5",
+  "w": 4,
+  "h": 9,
+  "bits": "APAAgACAAOAAEAAQABAAIADA",
+  "note": "部分面板的 5 比标准 MingLiU 位图窄一列"
+ }
+]

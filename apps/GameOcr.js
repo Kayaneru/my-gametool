@@ -1,0 +1,329 @@
+import fs from 'node:fs/promises'
+import fsSync from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import YAML from 'yaml'
+import plugin from '../../../lib/plugins/plugin.js'
+import Config from '../components/Config.js'
+import { analyze } from '../components/Analyzer.js'
+import { normalizeName } from '../components/Affix.js'
+
+/* ================================================================== *
+ * 指令表
+ *
+ * 所有指令都在这里：正则、处理函数、说明。
+ * 只有两条：识图（识别词条）、综合计算（识别 + 加权求和）。
+ * 格式参照 my-plugin：可选的 / 或 # 前缀。
+ * ================================================================== */
+
+const COMMANDS = [
+  {
+    title: '识图',
+    desc: '识别截图里的装备词条（只输出 Lv. 开头的行）',
+    fnc: 'ocr',
+    reg: /^(?:\/|#)?识图$/,
+  },
+  {
+    title: '综合计算',
+    desc: '识别词条并按权重求和，得出装备综合数值',
+    fnc: 'score',
+    reg: /^(?:\/|#)?综合计算$/,
+  },
+]
+
+const MAX_IMAGE_BYTES = 25 * 1024 * 1024
+const MAX_CHUNKS = 3
+
+export class GameOcr extends plugin {
+  constructor() {
+    super({
+      name: 'my-plugin-latale-ocr',
+      dsc: '装备截图识别：词条 / 综合数值',
+      event: 'message',
+      priority: 3000,
+      // log: false —— 正常处理不刷屏，只有出错才写日志
+      rule: COMMANDS.map(({ reg, fnc, desc }) => ({ reg, fnc, desc, log: false })),
+    })
+  }
+
+  /* ================================================================ *
+   * 识图：只输出 Lv. 开头的词条
+   * ================================================================ */
+
+  async ocr(e) {
+    const cfg = Config.get()
+    if (!cfg.enable) return false
+
+    const images = await this.collectImages(e)
+    if (!images.length) {
+      return this.reply(
+        ['没有找到图片。', '', '用法：发送装备截图并附上「#识图」，或引用一张图片再发命令。'].join('\n'),
+      )
+    }
+
+    try {
+      const { buffer } = await this.loadImage(images[0])
+      const passes = cfg.affix?.fusion ? 4 : 2
+      const analysis = await this.withTimeout(
+        analyze(buffer, cfg, { affix: true }),
+        Number(cfg.timeout || 60000) * passes,
+      )
+
+      if (!analysis.affixes.length) {
+        return this.reply(
+          [
+            '没有识别到形如「Lv.2 力量/魔力 +13801 [69%]」的词条行。',
+            '',
+            '可以试试：',
+            '1. 只截图装备面板，四周不要留太多无关画面',
+            '2. 尽量发送原图（聊天软件压缩过渡的图会掉精度）',
+          ].join('\n'),
+        )
+      }
+
+      const body = analysis.affixes.map((item, index) => `${index + 1}. ${item.text}`).join('\n')
+      return this.replyChunks(`识别到 ${analysis.affixes.length} 条词条：\n${body}`)
+    } catch (err) {
+      logger?.error(`[latale-ocr] 识别失败：${err?.stack || err}`)
+      return this.reply(`识别失败：${err?.message || err}\n可以查看日志了解详情。`)
+    }
+  }
+
+  /* ================================================================ *
+   * 综合计算：综合数值 = Σ(词条数值 × 权重)
+   * ================================================================ */
+
+  async score(e) {
+    const cfg = Config.get()
+    if (!cfg.enable) return false
+
+    const images = await this.collectImages(e)
+    if (!images.length) {
+      return this.reply(
+        ['没有找到图片。', '', '用法：发送装备截图并附上「#综合计算」，或引用一张图片再发命令。'].join('\n'),
+      )
+    }
+
+    try {
+      const { buffer } = await this.loadImage(images[0])
+      const passes = cfg.affix?.fusion ? 4 : 2
+      const analysis = await this.withTimeout(
+        analyze(buffer, cfg, { affix: true }),
+        Number(cfg.timeout || 60000) * passes,
+      )
+
+      if (!analysis.affixes.length) {
+        return this.reply('没有识别到 Lv. 开头的词条行，无法计算。')
+      }
+
+      const weights = loadWeights()
+      const result = scoreAffixes(analysis.affixes, weights)
+      const lines = result.items.map((item, index) => {
+        const value = item.counted ? `${item.value} × ${item.weight} = ${item.contribution}` : '无数值'
+        return `${index + 1}. ${item.text}   ${value}`
+      })
+
+      return this.replyChunks(
+        [`识别到 ${result.count} 条词条，综合数值：${result.total}`, '', ...lines].join('\n'),
+      )
+    } catch (err) {
+      logger?.error(`[latale-ocr] 综合计算出错：${err?.stack || err}`)
+      return this.reply(`计算失败：${err?.message || err}`)
+    }
+  }
+
+  /* ================================================================ *
+   * 输出辅助
+   * ================================================================ */
+
+  /** 按长度分条发送，避免超长消息被平台截断 */
+  async replyChunks(text) {
+    const limit = Config.get().output?.maxChars || 800
+    const lines = String(text).split('\n')
+    const chunks = []
+    let current = ''
+    for (const line of lines) {
+      if (current && current.length + line.length + 1 > limit) {
+        chunks.push(current)
+        current = line
+      } else {
+        current = current ? `${current}\n${line}` : line
+      }
+    }
+    if (current) chunks.push(current)
+
+    if (chunks.length <= MAX_CHUNKS) {
+      return Promise.all(chunks.map((chunk) => this.reply(chunk)))
+    }
+    const shown = chunks.slice(0, MAX_CHUNKS)
+    shown[MAX_CHUNKS - 1] += '\n……（内容较长，后面的部分已省略）'
+    return Promise.all(shown.map((chunk) => this.reply(chunk)))
+  }
+
+  /* ================================================================ *
+   * 取图
+   * ================================================================ */
+
+  /** 收集本消息与引用消息里的图片地址 */
+  async collectImages(e) {
+    const list = []
+    if (Array.isArray(e.img)) list.push(...e.img.filter(Boolean))
+
+    if (!list.length && typeof e.getReply === 'function') {
+      try {
+        const msg = await e.getReply()
+        for (const item of msg?.message || []) {
+          if (item?.type === 'image') list.push(item.url || item.file)
+        }
+      } catch {
+        /* 引用消息取不到时按无图处理 */
+      }
+    }
+    return list.filter((item) => typeof item === 'string' && item.trim())
+  }
+
+  /** 把各种形式的图片地址变成 Buffer */
+  async loadImage(source) {
+    if (source.startsWith('base64://')) {
+      return { buffer: Buffer.from(source.slice('base64://'.length), 'base64'), source: 'base64' }
+    }
+
+    if (/^https?:\/\//i.test(source)) {
+      const res = await fetch(source, { signal: AbortSignal.timeout(20000) })
+      if (!res.ok) throw new Error(`图片下载失败（HTTP ${res.status}）`)
+      const buffer = Buffer.from(await res.arrayBuffer())
+      if (buffer.length > MAX_IMAGE_BYTES) throw new Error('图片过大')
+      return { buffer, source }
+    }
+
+    const file = source.replace(/^file:\/\//, '')
+    if (await exists(file)) {
+      const stat = await fs.stat(file)
+      if (stat.size > MAX_IMAGE_BYTES) throw new Error('图片过大')
+      return { buffer: await fs.readFile(file), source: file }
+    }
+
+    // 部分适配器只给到临时文件名，这里再兜底找一次
+    const tmp = path.join(os.tmpdir(), path.basename(file))
+    if (await exists(tmp)) return { buffer: await fs.readFile(tmp), source: tmp }
+
+    throw new Error('图片地址无法读取')
+  }
+
+  withTimeout(promise, ms) {
+    const timeout = Number(ms) > 0 ? Number(ms) : 60000
+    let timer
+    const guard = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`识别超时（${timeout}ms）`)), timeout)
+    })
+    return Promise.race([promise, guard]).finally(() => clearTimeout(timer))
+  }
+}
+
+/* ================================================================== *
+ * 权重表（默认放在 config/weights.yaml）
+ * ================================================================== */
+
+const weightsFile = () => Config.weightsFile()
+
+const DEFAULT_WEIGHTS = `# 词条权重表
+#
+# 综合数值 = Σ(每条词条的数值 × 该词条的权重)
+#
+# 同一个词条可能出固定值（+32183）也可能出百分比（+16%），两者可以分别配权重：
+#   所有能力值: 1        # 固定值用这个
+#   所有能力值%: 0.2     # 带 % 的用这个；没写就回落到上面那个
+# 名字要和词条显示的一致（繁体）；没列出来的走 default。
+#
+# 数值取「+」后面的数字：+205 → 205，+8% → 8，+13801 → 13801。
+
+default: 1
+
+weights:
+`
+
+/** 首次运行生成权重表模板 */
+function ensureWeights() {
+  const file = weightsFile()
+  if (fsSync.existsSync(file)) return file
+  try {
+    fsSync.mkdirSync(path.dirname(file), { recursive: true })
+    fsSync.writeFileSync(file, DEFAULT_WEIGHTS, 'utf-8')
+  } catch (err) {
+    logger?.warn?.(`[latale-ocr] 生成权重表失败：${err?.message || err}`)
+  }
+  return file
+}
+
+/** 读权重表：{ default, map: Map<归一化词条名, 权重> }；带 % 的键是百分比专用 */
+function loadWeights() {
+  // 默认权重只认权重表里的 default，config.yaml 不再重复配置
+  const result = { default: 1, map: new Map() }
+  try {
+    const file = ensureWeights()
+    if (!fsSync.existsSync(file)) return result
+    const parsed = YAML.parse(fsSync.readFileSync(file, 'utf-8')) || {}
+    const defaultWeight = Number(parsed.default)
+    if (Number.isFinite(defaultWeight)) result.default = defaultWeight
+    for (const [name, weight] of Object.entries(parsed.weights || {})) {
+      const num = Number(weight)
+      if (Number.isFinite(num)) result.map.set(normalizeName(name), num)
+    }
+  } catch (err) {
+    logger?.warn?.(`[latale-ocr] 读取权重表失败：${err?.message || err}`)
+  }
+  return result
+}
+
+/**
+ * 取某条词条的权重
+ * - 带 % 的数值：先找「名称%」，再找「名称」，最后 default
+ * - 固定值：只找「名称」，再 default
+ */
+function weightOf(weights, name, isPercent) {
+  const key = normalizeName(name)
+  if (isPercent && weights.map.has(`${key}%`)) return weights.map.get(`${key}%`)
+  if (weights.map.has(key)) return weights.map.get(key)
+  return weights.default
+}
+
+/** 从「+205」「+8%」「-3」里取出数字 */
+function numericValue(value) {
+  const match = String(value ?? '').match(/-?\d+(?:\.\d+)?/)
+  return match ? Number(match[0]) : null
+}
+
+/** 综合数值 = Σ(词条数值 × 权重) */
+function scoreAffixes(affixes, weights) {
+  const items = []
+  let total = 0
+  let scored = 0
+  const round2 = (num) => Math.round(num * 100) / 100
+
+  for (const affix of affixes) {
+    const value = numericValue(affix.value)
+    const isPercent = String(affix.value ?? '').includes('%')
+    const weight = weightOf(weights, affix.name, isPercent)
+    if (value === null) {
+      items.push({ ...affix, value: null, weight, contribution: 0, counted: false })
+      continue
+    }
+    const contribution = round2(value * weight)
+    total = round2(total + contribution)
+    scored++
+    items.push({ ...affix, value, weight, contribution, counted: true })
+  }
+
+  return { items, total, scored, count: affixes.length }
+}
+
+async function exists(file) {
+  try {
+    await fs.access(file)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export default GameOcr
