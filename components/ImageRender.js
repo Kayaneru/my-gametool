@@ -27,6 +27,9 @@ const HEADER_H = 18
 
 const FALLBACK = { level: [190, 120, 0], name: [30, 63, 143], value: [122, 43, 191], bracket: [192, 57, 43] }
 
+// 字库里缺失但形状相同的字：O 与 0 在 MingLiU 12px 下是同一个位图
+const GLYPH_ALIASES = { O: '0' }
+
 let cache = null
 
 /** 两套字形：正文用常规体，表头用粗体（更醒目） */
@@ -48,6 +51,10 @@ function glyphs() {
         const [w, h] = key.slice(0, sep).split('x').map(Number)
         map.set(ch, { w, h, rows: Buffer.from(key.slice(sep + 1), 'base64') })
       }
+    }
+    // 字库里 O 和 0 的位图完全相同，按位图去重后 O 被合并掉了，用 0 补上
+    for (const [ch, alias] of Object.entries(GLYPH_ALIASES)) {
+      if (!map.has(ch) && map.has(alias)) map.set(ch, map.get(alias))
     }
     return map
   }
