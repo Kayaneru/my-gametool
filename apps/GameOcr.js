@@ -65,7 +65,7 @@ export class GameOcr extends plugin {
       const { buffer } = await this.loadImage(images[0])
       const passes = cfg.affix?.fusion ? 4 : 2
       const analysis = await this.withTimeout(
-        analyze(buffer, cfg, { affix: true }),
+        (signal) => analyze(buffer, cfg, { affix: true, signal }),
         Number(cfg.timeout || 60000) * passes,
       )
 
@@ -108,7 +108,7 @@ export class GameOcr extends plugin {
       const { buffer } = await this.loadImage(images[0])
       const passes = cfg.affix?.fusion ? 4 : 2
       const analysis = await this.withTimeout(
-        analyze(buffer, cfg, { affix: true }),
+        (signal) => analyze(buffer, cfg, { affix: true, signal }),
         Number(cfg.timeout || 60000) * passes,
       )
 
@@ -210,13 +210,34 @@ export class GameOcr extends plugin {
     throw new Error('图片地址无法读取')
   }
 
-  withTimeout(promise, ms) {
+  /**
+   * 给一次分析加超时
+   *
+   * 超时后不只是「让调用方先走」，还会 abort 掉底层任务：
+   * OcrEngine 的队列是串行的，如果超时的任务继续跑完剩下的轮次，
+   * 后面所有人的请求都会排在一个「已经没人等」的任务后面。
+   *
+   * @param {(signal:AbortSignal) => Promise<any>} run 接收取消信号的执行函数
+   * @param {number} ms 超时毫秒数
+   */
+  withTimeout(run, ms) {
     const timeout = Number(ms) > 0 ? Number(ms) : 60000
+    const controller = new AbortController()
     let timer
     const guard = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`识别超时（${timeout}ms）`)), timeout)
+      timer = setTimeout(() => {
+        // 先 abort 再 reject：让底层任务知道「已经没人等了」，
+        // 否则它会继续跑完剩下的几轮 OCR，把串行队列堵给后面的人
+        controller.abort()
+        reject(new Error(`识别超时（${timeout}ms）`))
+      }, timeout)
     })
-    return Promise.race([promise, guard]).finally(() => clearTimeout(timer))
+    // 用 Promise.resolve().then 包一层：同步抛出的错误也能进 work，
+    // 不会因为 race 还没建立而漏成 unhandledRejection
+    const work = Promise.resolve().then(() => run(controller.signal))
+    // 超时后 work 的 reject 不再有人等，这里兜住，避免 unhandledRejection 刷日志
+    work.catch(() => {})
+    return Promise.race([work, guard]).finally(() => clearTimeout(timer))
   }
 }
 

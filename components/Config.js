@@ -23,6 +23,12 @@ const defaultConfig = {
     dir: 'resources/fontbank',
     minCoverage: 0.7,
     minLineRatio: 0.98,
+    // 含 Lv. 的行放宽一点：行首常带小图标/格子残影，差几个字符也不该整行丢掉
+    minAffixLineRatio: 0.5,
+    // 截图带了面板外的 UI 时，自动找「文字面板」区域再识别
+    autoCrop: true,
+    // 字形库认不出时是否回落到 OCR；默认关闭（OCR 精度差，宁可提示没认出）
+    ocrFallback: false,
   },
   affix: {
     enable: true,
@@ -31,6 +37,10 @@ const defaultConfig = {
     percentLimit: 100,
     dualPass: true,
     fusion: true,
+    // 左右对比布局时只看哪一侧：left / right / both
+    compareSide: 'left',
+    // 同一块面板里 Lv. 行左边缘的允许偏差（像素），超过就算另一块面板
+    compareGap: 24,
   },
   score: {
     // 权重表路径；表里的 default 就是默认权重，不再在 config.yaml 里重复配置

@@ -13,8 +13,26 @@ import zlib from 'node:zlib'
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
-/** 最大输出像素数，防止超大图放大后把内存吃满 */
-const MAX_PIXELS = 16 * 1024 * 1024
+/**
+ * 放大后的「目标像素」上限
+ *
+ * 换算一下就知道该定多少：只有宽度 < 640 的图才会被放大（宽 ≥ 640 时
+ * targetScale 被钳到 1，直接原图识别），所以放大后的宽基本就是 640，
+ * 4M 意味着高度可以到 6000 多——正常装备面板连它的零头都用不到。
+ *
+ * 定得太大不会让识别变准，只会让 resize 的输出缓冲和 PNG 编码的中间
+ * 缓冲一起变大；定得太小则会让长条截图放弃放大。
+ */
+const MAX_TARGET_PIXELS = 4 * 1024 * 1024
+
+/**
+ * 每个分带最多覆盖的源行数
+ *
+ * resize 的横趟结果按「输出行分带」临时保存：一带只算它需要的那几行源数据，
+ * 带与带之间最多重叠 2×radius 行。这样中间缓冲和「图有多高」无关，
+ * 只和带宽有关——放大时一带约 256 行，缩小时按半径自适应。
+ */
+const BAND_SRC_ROWS = 256
 
 /* ------------------------------------------------------------------ *
  * 格式嗅探
@@ -276,6 +294,13 @@ function clampByte(value) {
 
 /**
  * Lanczos3 缩放（横竖分离，先横后竖）
+ *
+ * 中间缓冲不再是 `dw × sh` 的整幅 Float32，而是按「输出行分带」处理：
+ * 一带只用它覆盖的那几行源数据（带与带最多重叠 2×radius 行），缓冲只按
+ * 最大带宽分配一次、各带复用。
+ * 结果与原实现逐字节一致（只是把同一批运算分批做），但峰值内存从
+ * 「和整图高度成正比」变成「和带宽成正比」。
+ *
  * @param {{width:number,height:number,data:Uint8ClampedArray}} img
  */
 export function resize(img, dw, dh) {
@@ -284,45 +309,92 @@ export function resize(img, dw, dh) {
 
   const xTable = buildWeights(sw, dw)
   const yTable = buildWeights(sh, dh)
+  const rowBytes = dw * 4
+  const out = new Uint8ClampedArray(dw * dh * 4)
 
-  const tmp = new Float32Array(dw * sh * 4)
-  for (let y = 0; y < sh; y++) {
-    const rowIn = y * sw * 4
-    const rowOut = y * dw * 4
-    for (let x = 0; x < dw; x++) {
-      const { indices, weights } = xTable[x]
-      const out = rowOut + x * 4
-      let r = 0
-      let g = 0
-      let b = 0
-      let a = 0
+  // 竖趟每行要读的「带内行偏移」预先算好复用，避免在内层循环里做乘法和分配
+  let maxTaps = 1
+  for (let y = 0; y < dh; y++) if (yTable[y].indices.length > maxTaps) maxTaps = yTable[y].indices.length
+  const offsets = new Int32Array(maxTaps)
+
+  // 先规划分带：一带 = 连续若干输出行 + 它们用到的源行区间
+  const bands = []
+  let maxRows = 1
+  for (let by = 0; by < dh; ) {
+    let s0 = sh
+    let s1 = -1
+    let be = by
+    while (be < dh) {
+      const { indices } = yTable[be]
+      let n0 = s0
+      let n1 = s1
       for (let k = 0; k < indices.length; k++) {
-        const p = rowIn + indices[k] * 4
-        const w = weights[k]
-        r += src[p] * w
-        g += src[p + 1] * w
-        b += src[p + 2] * w
-        a += src[p + 3] * w
+        const row = indices[k]
+        if (row < n0) n0 = row
+        if (row > n1) n1 = row
       }
-      tmp[out] = r
-      tmp[out + 1] = g
-      tmp[out + 2] = b
-      tmp[out + 3] = a
+      // 至少保留一行输出，避免空转
+      if (be > by && n1 - n0 + 1 > BAND_SRC_ROWS) break
+      s0 = n0
+      s1 = n1
+      be++
     }
+    const rows = s1 - s0 + 1
+    if (rows > maxRows) maxRows = rows
+    bands.push({ by, be, s0, s1 })
+    by = be
   }
 
-  const out = new Uint8ClampedArray(dw * dh * 4)
-  for (let y = 0; y < dh; y++) {
-    const { indices, weights } = yTable[y]
-    const rowOut = y * dw * 4
-    for (let x = 0; x < dw * 4; x++) {
-      let sum = 0
-      for (let k = 0; k < indices.length; k++) sum += tmp[indices[k] * dw * 4 + x] * weights[k]
-      out[rowOut + x] = clampByte(sum)
+  // 中间缓冲只按「最大带宽」分配一次，各带复用：
+  // 分带本来就是为了省内存，不能反过来指望 GC 及时回收每一带的小缓冲
+  const tmp = new Float32Array(rowBytes * maxRows)
+
+  for (const { by, be, s0, s1 } of bands) {
+    // 横趟：只算这一带用到的源行
+    for (let sy = s0; sy <= s1; sy++) {
+      const rowIn = sy * sw * 4
+      const rowOut = (sy - s0) * rowBytes
+      for (let x = 0; x < dw; x++) {
+        const { indices, weights } = xTable[x]
+        const at = rowOut + x * 4
+        let r = 0
+        let g = 0
+        let b = 0
+        let a = 0
+        for (let k = 0; k < indices.length; k++) {
+          const p = rowIn + indices[k] * 4
+          const w = weights[k]
+          r += src[p] * w
+          g += src[p + 1] * w
+          b += src[p + 2] * w
+          a += src[p + 3] * w
+        }
+        tmp[at] = r
+        tmp[at + 1] = g
+        tmp[at + 2] = b
+        tmp[at + 3] = a
+      }
+    }
+
+    // 竖趟：从带内取源行，下标统一减去 s0
+    for (let y = by; y < be; y++) {
+      const { indices, weights } = yTable[y]
+      const rowOut = y * rowBytes
+      for (let k = 0; k < indices.length; k++) offsets[k] = (indices[k] - s0) * rowBytes
+      for (let x = 0; x < rowBytes; x++) {
+        let sum = 0
+        for (let k = 0; k < weights.length; k++) sum += tmp[offsets[k] + x] * weights[k]
+        out[rowOut + x] = clampByte(sum)
+      }
     }
   }
 
   return { width: dw, height: dh, data: out }
+}
+
+/** 补白宽度：放大倍数越大，留白按比例跟着涨 */
+function padFor(scale, padding) {
+  return Math.round(padding * Math.max(1, scale / 2))
 }
 
 /** 四周补白，Tesseract 对贴边的文字行识别更差 */
@@ -359,14 +431,17 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0
 }
 
-function chunk(type, data) {
-  const len = Buffer.alloc(4)
-  len.writeUInt32BE(data.length)
-  const body = Buffer.concat([Buffer.from(type, 'ascii'), data])
-  const crc = Buffer.alloc(4)
-  crc.writeUInt32BE(crc32(body))
-  return Buffer.concat([len, body, crc])
+/** 按最终长度一次分配、逐块写入：避免每个 chunk 各复制一遍、再整体 concat 一遍 */
+function writeChunk(out, offset, type, data) {
+  out.writeUInt32BE(data.length, offset)
+  out.write(type, offset + 4, 4, 'ascii')
+  data.copy(out, offset + 8)
+  const crcAt = offset + 8 + data.length
+  out.writeUInt32BE(crc32(out.subarray(offset + 4, crcAt)), crcAt)
+  return crcAt + 4
 }
+
+const EMPTY = Buffer.alloc(0)
 
 export function encodePng(img) {
   const { width, height, data } = img
@@ -382,12 +457,15 @@ export function encodePng(img) {
   ihdr[8] = 8
   ihdr[9] = 6
   const payload = zlib.deflateSync(raw, { level: 6 })
-  return Buffer.concat([
-    PNG_SIGNATURE,
-    chunk('IHDR', ihdr),
-    chunk('IDAT', payload),
-    chunk('IEND', Buffer.alloc(0)),
-  ])
+
+  // 8 字节签名 + 三个 chunk（各自 12 字节头尾）
+  const out = Buffer.alloc(8 + (12 + 13) + (12 + payload.length) + (12 + EMPTY.length))
+  PNG_SIGNATURE.copy(out, 0)
+  let pos = 8
+  pos = writeChunk(out, pos, 'IHDR', ihdr)
+  pos = writeChunk(out, pos, 'IDAT', payload)
+  writeChunk(out, pos, 'IEND', EMPTY)
+  return out
 }
 
 /* ------------------------------------------------------------------ *
@@ -455,11 +533,11 @@ export async function prepare(buf, options = {}) {
   const meta = sniff(buf) || {}
   let scale = targetScale(meta.width, opts)
 
-  // 像素上限保护：放大后超过上限就逐级降档
-  if (meta.width && meta.height) {
-    while (scale > 1 && meta.width * meta.height * scale * scale > MAX_PIXELS) {
-      scale = Math.max(1, Math.round((scale - 0.5) * 100) / 100)
-    }
+  // 像素预算：按目标像素反推允许的放大倍数，而不是按 0.5 逐级降档硬试
+  // （逐级降档可能把 1.98 降到 1.5，白丢分辨率）
+  if (meta.width && meta.height && meta.width * meta.height > 0) {
+    const allowed = Math.sqrt(MAX_TARGET_PIXELS / (meta.width * meta.height))
+    if (scale > allowed) scale = Math.max(1, Math.floor(allowed * 100) / 100)
   }
 
   if (scale <= 1.01) return { buffer: buf, changed: false, note: '', ...meta }
@@ -486,11 +564,22 @@ export async function prepare(buf, options = {}) {
     }
   }
 
-  const dw = Math.round(decoded.width * scale)
-  const dh = Math.round(decoded.height * scale)
-  if (dw * dh > MAX_PIXELS) return { buffer: buf, changed: false, note: '图片过大，跳过放大', ...meta }
+  let dw = Math.round(decoded.width * scale)
+  let dh = Math.round(decoded.height * scale)
+  let pad = padFor(scale, opts.padding)
+  // 预算按「补白后的最终图」算——那才是真正要编码、要交给 Tesseract 的那张。
+  // 补白本身也有 48px 起的固定开销，长条图上占比不小，不能漏掉。
+  while (scale > 1.01 && (dw + pad * 2) * (dh + pad * 2) > MAX_TARGET_PIXELS) {
+    scale = Math.floor((scale - 0.01) * 100) / 100
+    dw = Math.round(decoded.width * scale)
+    dh = Math.round(decoded.height * scale)
+    pad = padFor(scale, opts.padding)
+  }
+  if (scale <= 1.01) return { buffer: buf, changed: false, note: '图片过大，跳过放大', ...meta }
 
-  const resized = padWhite(resize(decoded, dw, dh), Math.round(opts.padding * Math.max(1, scale / 2)))
+  const scaled = resize(decoded, dw, dh)
+  decoded = null // 原图后面用不到了，尽早让 GC 回收，别和编码缓冲叠在一起
+  const resized = padWhite(scaled, pad)
   return {
     buffer: encodePng(resized),
     changed: true,

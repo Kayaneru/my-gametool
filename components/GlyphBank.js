@@ -183,16 +183,19 @@ function extractGlyph(mask, width, x0, y0, x1, y1) {
  * 不能只按「空白列」切字：点阵字里很多字形内部本来就有整列空白（性、物、化），
  * 按列切会把一个字劈成两半。这里从当前位置试各种宽度，取先命中的最宽匹配，
  * 宽度必须首尾都有墨，既切得出完整的字，也不会把相邻两字粘成一个。
+ *
+ * 一行里如果出现很大的横向间隙（比如左右对比的两块面板），就在间隙处切成多段，
+ * 各段单独成行——否则左右两个装备的词条会粘成一行。
  */
-function decodeBand(mask, width, y0, y1, bank, spaceGap) {
+function decodeBand(mask, width, y0, y1, bank, spaceGap, splitGap = 36) {
   const colInk = new Uint32Array(width)
   for (let y = y0; y <= y1; y++) {
     for (let x = 0; x < width; x++) if (mask[y * width + x]) colInk[x]++
   }
 
   const maxWidth = Math.min(16, bank.maxWidth || 16)
-  const glyphs = []
-  let matched = 0
+  let glyphs = []
+  const segments = []
   let gap = 0
 
   /** 全角标点本身很宽但墨迹窄，两侧的空白不是词间空格 */
@@ -201,6 +204,11 @@ function decodeBand(mask, width, y0, y1, bank, spaceGap) {
     for (let i = glyphs.length - 1; i >= 0; i--) if (!glyphs[i].space) return glyphs[i].ch
     return null
   }
+  const closeSegment = () => {
+    if (glyphs.some((g) => !g.space)) segments.push(finishSegment(glyphs, y0, y1))
+    glyphs = []
+    gap = 0
+  }
 
   for (let x = 0; x < width; ) {
     if (!colInk[x]) {
@@ -208,6 +216,7 @@ function decodeBand(mask, width, y0, y1, bank, spaceGap) {
       x++
       continue
     }
+    if (glyphs.length && gap >= splitGap) closeSegment()
 
     let hit = null
     for (let w = Math.min(maxWidth, width - x); w >= 1; w--) {
@@ -233,7 +242,6 @@ function decodeBand(mask, width, y0, y1, bank, spaceGap) {
       }
       glyphs.push({ ch: hit.ch, exact: hit.exact, x, y: hit.y0, w: hit.w, h: hit.h, rows: hit.rows })
       gap = 0
-      matched++
       x += hit.w
       continue
     }
@@ -255,35 +263,157 @@ function decodeBand(mask, width, y0, y1, bank, spaceGap) {
     gap = 0
     x = end
   }
+  closeSegment()
 
-  const total = glyphs.filter((g) => !g.space).length
+  return segments
+}
+
+/** 把一段字形收尾成一行：剥掉首尾杂字、算命中率、给出横向范围 */
+function finishSegment(glyphs, y0, y1) {
+  // 行首/行尾的未匹配段多半是图标、边框残影：不计入命中率，也不进文本。
+  // 最多各剥 2 段，避免把「真的认不出的字」也吞掉。
+  let from = 0
+  let to = glyphs.length - 1
+  while (from <= to && glyphs[from].space) from++
+  for (let i = 0; i < 2 && from <= to; i++) {
+    if (glyphs[from].space) break
+    if (glyphs[from].ch) break
+    from++
+  }
+  while (from <= to && glyphs[from].space) from++
+  while (to >= from && glyphs[to].space) to--
+  for (let i = 0; i < 2 && to >= from; i++) {
+    if (glyphs[to].space) break
+    if (glyphs[to].ch) break
+    to--
+  }
+  while (to >= from && glyphs[to].space) to--
+
+  const kept = from <= to ? glyphs.slice(from, to + 1) : []
+  let total = 0
+  let keptMatched = 0
+  let x0 = Infinity
+  let x1 = -Infinity
+  for (const g of kept) {
+    if (g.space) continue
+    total++
+    if (g.ch) keptMatched++
+    if (g.x < x0) x0 = g.x
+    if (g.x + Math.max(g.w, 1) - 1 > x1) x1 = g.x + Math.max(g.w, 1) - 1
+  }
+
   return {
-    text: glyphs.map((g) => g.ch ?? '□').join('').trim(),
+    text: kept.map((g) => g.ch ?? '□').join('').trim(),
     y0,
     y1,
     height: y1 - y0 + 1,
-    matched,
+    matched: keptMatched,
     total,
-    ratio: total ? matched / total : 0,
-    glyphs,
+    ratio: total ? keptMatched / total : 0,
+    x0: total ? x0 : 0,
+    x1: total ? x1 : 0,
+    glyphs: kept,
   }
+}
+
+/**
+ * 找「文字面板」区域（截图常把背包、按钮一起带进来）
+ *
+ * 做法：先用贯穿全图的竖线（>=90% 高度）把画面切成若干块，
+ * 再按「白色背景占比」挑出像文字面板的那块——面板是白底黑字，
+ * 背包格子/按钮是大片彩色图标，两者差距很明显。
+ *
+ * @returns 候选区域数组，第一个永远是整图；后面是按可信度排序的面板区域
+ */
+export function detectTextRegions(image, options = {}) {
+  const { width, height, data } = image
+  const regions = [{ x0: 0, x1: width - 1, full: true }]
+  const minWidthRatio = options.minWidthRatio ?? 0.25
+  const whiteThreshold = options.whiteThreshold ?? 0.75
+  if (width < 120 || height < 60) return regions
+
+  const inkThreshold = options.inkThreshold ?? 40
+  const colCount = new Uint32Array(width)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4
+      if (255 - Math.min(data[i], data[i + 1], data[i + 2]) > inkThreshold) colCount[x]++
+    }
+  }
+
+  // 全高竖线 → 分割边界
+  const bounds = [0]
+  let runStart = -1
+  for (let x = 0; x < width; x++) {
+    if (colCount[x] >= height * 0.9) {
+      if (runStart < 0) runStart = x
+      continue
+    }
+    if (runStart >= 0) {
+      bounds.push(runStart, x)
+      runStart = -1
+    }
+  }
+  if (runStart >= 0) bounds.push(runStart, width)
+  bounds.push(width)
+  bounds.sort((a, b) => a - b)
+
+  const candidates = []
+  const seen = new Set()
+  for (let i = 0; i + 1 < bounds.length; i++) {
+    const x0 = bounds[i]
+    const x1 = bounds[i + 1] - 1
+    const w = x1 - x0 + 1
+    if (w < width * minWidthRatio) continue
+    if (x0 === 0 && x1 === width - 1) continue
+    const key = `${x0}:${x1}`
+    if (seen.has(key)) continue
+    seen.add(key)
+
+    // 抽样估算白色背景占比（每 2 行 / 每 2 列取一个点，够用且快）
+    let total = 0
+    let white = 0
+    for (let y = 0; y < height; y += 2) {
+      for (let x = x0; x <= x1; x += 2) {
+        const i = (y * width + x) * 4
+        total++
+        if (Math.min(data[i], data[i + 1], data[i + 2]) >= 235) white++
+      }
+    }
+    const ratio = total ? white / total : 0
+    if (ratio >= whiteThreshold) candidates.push({ x0, x1, white: ratio })
+  }
+
+  candidates.sort((a, b) => b.white - a.white)
+  return regions.concat(candidates.slice(0, 2))
 }
 
 /**
  * 把一张图解码成文本行
  * @param {{width:number,height:number,data:Uint8Array}} image RGBA
  * @param {object|object[]} banks 字形库（可传多个字重，按行择优）
- * @param {{inkThreshold?:number, spaceGap?:number, minLineGlyphs?:number}} options
+ * @param {{inkThreshold?:number, spaceGap?:number, minLineGlyphs?:number, crop?:{x0:number,x1:number}}} options
  */
 export function decodeImage(image, banks, options = {}) {
   const inkThreshold = options.inkThreshold ?? 40
   const spaceGap = options.spaceGap ?? 4
+  const splitGap = options.splitGap ?? 36
   const minLineGlyphs = options.minLineGlyphs ?? 1
   const bankList = (Array.isArray(banks) ? banks : [banks]).filter(Boolean)
   if (!bankList.length) return { lines: [], matched: 0, total: 0 }
 
   const { width, height } = image
   const mask = buildMask(image, inkThreshold)
+  const crop = options.crop && options.crop.x1 - options.crop.x0 >= 8 ? options.crop : null
+
+  // 只保留面板区域：截图常把背包、按钮一起带进来，裁掉后行首就不会多出图标残影
+  if (crop) {
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (x < crop.x0 || x > crop.x1) mask[y * width + x] = 0
+      }
+    }
+  }
 
   // 去掉贯穿整图的竖线（面板边框、滚动条）：否则行投影永远不为 0，
   // 整张图会被当成一行，切字全乱。单个字形的一列墨迹最多十几像素，不会误伤。
@@ -344,15 +474,20 @@ export function decodeImage(image, banks, options = {}) {
   for (const [y0, y1] of splitBands) {
     let best = null
     for (const bank of bankList) {
-      const line = decodeBand(mask, width, y0, y1, bank, spaceGap)
-      if (!best || line.ratio > best.ratio + 1e-9) best = line
-      if (best.ratio >= 0.999) break // 已经全中，不必再试别的字重
+      const segments = decodeBand(mask, width, y0, y1, bank, spaceGap, splitGap)
+      const matched = segments.reduce((sum, line) => sum + line.matched, 0)
+      const total = segments.reduce((sum, line) => sum + line.total, 0)
+      const ratio = total ? matched / total : 0
+      if (!best || ratio > best.ratio + 1e-9) best = { segments, matched, total, ratio }
+      if (ratio >= 0.999) break // 已经全中，不必再试别的字重
     }
-    if (!best || best.total < minLineGlyphs) continue
+    if (!best) continue
     matchedTotal += best.matched
     glyphTotal += best.total
-    lines.push(best)
+    for (const line of best.segments) {
+      if (line.total >= minLineGlyphs) lines.push(line)
+    }
   }
 
-  return { lines, matched: matchedTotal, total: glyphTotal }
+  return { lines, matched: matchedTotal, total: glyphTotal, crop }
 }

@@ -37,6 +37,43 @@ const workerPsm = new Map()
 /** 所有识别串行执行 */
 let queue = Promise.resolve()
 
+/** 已入队但尚未结束的任务数（含正在跑的那一个），用于背压 */
+let inflight = 0
+
+/**
+ * 排队上限
+ *
+ * 正常情况下一次识别只要 1~4 秒，队列不会堆积。但低配机器 + 多用户同时发图时，
+ * 无上限的队列会让后来的人等上几分钟——快速失败比让人干等更体面。
+ */
+const MAX_INFLIGHT = 8
+
+/* ------------------------------------------------------------------ *
+ * 取消
+ *
+ * tesseract.js 没有中断推理的接口，已经开跑的那一轮没法真正掐掉；
+ * 但可以在「轮到本任务时」和「每一轮之间」检查取消标记，
+ * 让那些已经超时、没人再等的请求不再推进后续轮次。
+ * ------------------------------------------------------------------ */
+
+/** 任务被调用方取消（通常是超时）时抛出，用来和「识别失败」区分 */
+export class OcrCancelled extends Error {
+  constructor(message = '识别已取消') {
+    super(message)
+    this.name = 'OcrCancelled'
+    this.cancelled = true
+  }
+}
+
+export function isCancelled(err) {
+  return err instanceof OcrCancelled || err?.cancelled === true
+}
+
+/** 多轮识别之间调用：已取消就立刻退出，不再浪费一次 WASM 推理 */
+export function assertNotCancelled(signal, message) {
+  if (signal?.aborted) throw new OcrCancelled(message)
+}
+
 function tessdataDir() {
   const configured = Config.get().tessdata
   if (!configured) return path.join(pluginRoot, 'resources', 'tessdata')
@@ -90,39 +127,55 @@ function getWorker(lang) {
 /**
  * 识别一张图片
  * @param {Buffer} buffer 图片二进制
- * @param {{lang?:string, psm?:number, detail?:boolean}} options detail=true 时额外返回每行置信度
+ * @param {{lang?:string, psm?:number, detail?:boolean, signal?:AbortSignal}} options
+ *   detail=true 时额外返回每行置信度；signal 被 abort 后，尚未开始的任务会直接跳过
  * @returns {Promise<{text:string, lines:{text:string,confidence:number}[], elapsed:number}>}
  */
 export async function recognize(buffer, options = {}) {
   const lang = options.lang || Config.get().lang || 'chi_tra'
   const psm = String(options.psm ?? Config.get().psm ?? 6)
+  const signal = options.signal
 
-  const task = queue.then(async () => {
-    const started = Date.now()
-    const worker = await getWorker(lang)
-    if (workerPsm.get(lang) !== psm) {
-      await worker.setParameters({
-        tessedit_pageseg_mode: psm,
-        preserve_interword_spaces: '1',
-      })
-      workerPsm.set(lang, psm)
-    }
-    const output = options.detail ? { text: true, blocks: true } : { text: true }
-    const { data } = await worker.recognize(buffer, {}, output)
-    return {
-      text: data.text || '',
-      lines: (data.blocks || [])
-        .flatMap((block) => block.paragraphs || [])
-        .flatMap((para) => para.lines || [])
-        .map((line) => ({
-          text: line.text || '',
-          confidence: Math.round(line.confidence ?? 0),
-          bbox: line.bbox || null,
-        }))
-        .filter((line) => line.text.trim()),
-      elapsed: Date.now() - started,
-    }
-  })
+  // 排队前就已经取消的，连队列都不进
+  assertNotCancelled(signal)
+  if (inflight >= MAX_INFLIGHT) {
+    throw new Error(`识别队列已满（${inflight} 个任务在排队），请稍后再发`)
+  }
+
+  inflight++
+  const task = queue
+    .then(async () => {
+      // 排队期间被取消：跳过，不再占用一次完整的 WASM 推理
+      assertNotCancelled(signal)
+
+      const started = Date.now()
+      const worker = await getWorker(lang)
+      if (workerPsm.get(lang) !== psm) {
+        await worker.setParameters({
+          tessedit_pageseg_mode: psm,
+          preserve_interword_spaces: '1',
+        })
+        workerPsm.set(lang, psm)
+      }
+      const output = options.detail ? { text: true, blocks: true } : { text: true }
+      const { data } = await worker.recognize(buffer, {}, output)
+      return {
+        text: data.text || '',
+        lines: (data.blocks || [])
+          .flatMap((block) => block.paragraphs || [])
+          .flatMap((para) => para.lines || [])
+          .map((line) => ({
+            text: line.text || '',
+            confidence: Math.round(line.confidence ?? 0),
+            bbox: line.bbox || null,
+          }))
+          .filter((line) => line.text.trim()),
+        elapsed: Date.now() - started,
+      }
+    })
+    .finally(() => {
+      inflight--
+    })
 
   // 无论成功失败都要把队列放行，否则一次报错会卡死后续请求
   queue = task.catch(() => {})

@@ -1,10 +1,10 @@
 import path from 'node:path'
 import Config from './Config.js'
 import { decodeAny, prepare } from './ImagePrep.js'
-import { recognize } from './OcrEngine.js'
+import { recognize, assertNotCancelled, isCancelled } from './OcrEngine.js'
 import { cleanupLines } from './TextCleaner.js'
 import { configuredDictionary, fuseAffixes, parseAffixLines } from './Affix.js'
-import { decodeImage, loadBank, loadVariants, applyVariants } from './GlyphBank.js'
+import { decodeImage, detectTextRegions, loadBank, loadVariants, applyVariants } from './GlyphBank.js'
 import { pluginRoot } from '../model/path.js'
 
 /**
@@ -12,15 +12,28 @@ import { pluginRoot } from '../model/path.js'
  *
  * 插件命令与 tools/dataset.mjs 都走这里，保证「评估的东西」和「线上跑的东西」是同一套逻辑。
  *
+ * OCR 只作为最后手段：glyph.ocrFallback 默认关闭，字形库认不出就直接返回空结果，
+ * 由命令给出「没认出词条」的提示，而不是抛「OCR 不可用」。
+ *
+ * 传了 options.signal 时，超时（abort）会在这里尽早退出：
+ * 已经没人等的结果没必要把后面的几轮 OCR 跑完。
+ *
  * @param {Buffer} buffer 图片二进制
  * @param {object} cfg 配置（默认读 Config）
- * @param {{affix?:boolean, glyph?:boolean}} options
+ * @param {{affix?:boolean, glyph?:boolean, signal?:AbortSignal}} options
  * @returns {Promise<{source:'glyph'|'ocr', prep:object, main:object, lines:string[], affixes:object[], coverage?:number}>}
  */
 export async function analyze(buffer, cfg = Config.get(), options = {}) {
   if (options.glyph !== false) {
     const glyph = await tryGlyph(buffer, cfg, options)
-    if (glyph) return glyph
+    if (glyph) {
+      // 没认出词条、又不允许 OCR 时，直接把字形库的结果交回去（避免无谓的 OCR）
+      if (!options.affix || glyph.affixes.length || cfg.glyph?.ocrFallback !== true) return glyph
+    }
+    assertNotCancelled(options.signal)
+    if (cfg.glyph?.ocrFallback !== true) {
+      return { source: 'glyph', coverage: 0, prep: { scale: 1, changed: false, note: '' }, main: { text: '', lines: [] }, lines: [], affixes: [] }
+    }
   }
   return analyzeWithOcr(buffer, cfg, options)
 }
@@ -52,6 +65,8 @@ function getBanks(cfg) {
 }
 
 async function tryGlyph(buffer, cfg, options = {}) {
+  assertNotCancelled(options.signal)
+
   const banks = getBanks(cfg)
   if (!banks || cfg.glyph?.enable === false) return null
 
@@ -59,20 +74,86 @@ async function tryGlyph(buffer, cfg, options = {}) {
   const image = await decodeAny(buffer)
   if (!image) return null
 
-  const decoded = decodeImage(image, banks, cfg.glyph || {})
-  if (!decoded.total) return null
-
-  const coverage = decoded.matched / decoded.total
-  if (coverage < (cfg.glyph?.minCoverage ?? 0.7)) return null
-
+  const minCoverage = cfg.glyph?.minCoverage ?? 0.7
   const minLineRatio = cfg.glyph?.minLineRatio ?? 0.98
-  const goodLines = decoded.lines.filter((line) => line.ratio >= minLineRatio)
-  if (!goodLines.length) return null
+  // 词条行常带小图标/格子的干扰，命中率会明显偏低；只要结构像词条就放宽得多
+  const minAffixRatio = cfg.glyph?.minAffixLineRatio ?? 0.5
+  const acceptLine = (line) =>
+    line.ratio >= minLineRatio || (/Lv\.[\d]/.test(line.text) && line.ratio >= minAffixRatio)
+  const parseOptions = { percentLimit: cfg.affix?.percentLimit ?? 100 }
+  const dictionary = options.affix ? configuredDictionary() : null
+  const parseFrom = (decodedLines) => {
+    const pass = {
+      lang: 'glyph',
+      scale: 1,
+      primary: true,
+      items: parseAffixLines(
+        decodedLines
+          .filter(acceptLine)
+          .map((line) => ({ text: polishGlyphText(line.text), y: (line.y0 + line.y1) / 2 })),
+        parseOptions,
+      ),
+    }
+    return fuseAffixes([pass], {
+      dictionary,
+      maxDistance: cfg.affix?.maxDistance ?? 2,
+      percentLimit: cfg.affix?.percentLimit ?? 100,
+    })
+  }
 
+  // 截图可能带了背包/按钮：整图之外，再试「文字面板」区域，按识别到的词条数择优
+  const regions =
+    cfg.glyph?.autoCrop === false
+      ? [{ x0: 0, x1: image.width - 1, full: true }]
+      : detectTextRegions(image, cfg.glyph || {})
+
+  let best = null
+  for (const region of regions) {
+    assertNotCancelled(options.signal)
+    const decoded = decodeImage(image, banks, { ...(cfg.glyph || {}), crop: region })
+    if (!decoded.total) continue
+
+    const coverage = decoded.matched / decoded.total
+    if (coverage < minCoverage) continue
+
+    if (!decoded.lines.some(acceptLine)) continue
+    const affixes = options.affix ? parseFrom(decoded.lines) : []
+
+    const score = affixes.length * 1000 + coverage
+    if (!best || score > best.score) best = { decoded, coverage, affixes, score, region }
+  }
+
+  if (!best) return null
+
+  let { decoded, coverage, affixes, region } = best
+
+  // 左右对比布局：把目标那一侧单独裁出来再认一遍，避免两边文字互相干扰
+  const compare = options.affix ? detectComparison(decoded.lines, cfg, image.width) : null
+  if (compare) {
+    const side = cfg.affix?.compareSide ?? 'left'
+    const targets = side === 'both' ? [compare.left, compare.right] : [side === 'right' ? compare.right : compare.left]
+    const parts = []
+    for (const target of targets) {
+      const sub = decodeImage(image, banks, { ...(cfg.glyph || {}), crop: target })
+      if (!sub.total) continue
+      const subCoverage = sub.matched / sub.total
+      if (subCoverage < minCoverage) continue
+      const subAffixes = parseFrom(sub.lines)
+      if (!subAffixes.length) continue
+      parts.push({ sub, coverage: subCoverage, affixes: subAffixes })
+    }
+    if (parts.length) {
+      decoded = { lines: parts.flatMap((part) => part.sub.lines) }
+      coverage = parts.reduce((sum, part) => sum + part.coverage, 0) / parts.length
+      affixes = parts.flatMap((part) => part.affixes)
+      region = { x0: Math.min(...targets.map((t) => t.x0)), x1: Math.max(...targets.map((t) => t.x1)) }
+    }
+  }
   const lines = decoded.lines.map((line) => polishGlyphText(line.text)).filter((line) => keepGlyphLine(line))
-  const result = {
+  return {
     source: 'glyph',
     coverage,
+    crop: region,
     glyph: decoded,
     prep: { scale: 1, changed: false, note: '' },
     main: {
@@ -80,32 +161,45 @@ async function tryGlyph(buffer, cfg, options = {}) {
       lines: decoded.lines.map(toOcrLikeLine).filter((line) => keepGlyphLine(line.text)),
     },
     lines: lines.filter((line) => line.trim()),
-    affixes: [],
+    affixes,
   }
+}
 
-  if (options.affix) {
-    const parseOptions = { percentLimit: cfg.affix?.percentLimit ?? 100 }
-    const pass = {
-      lang: 'glyph',
-      scale: 1,
-      primary: true,
-      items: parseAffixLines(
-        decoded.lines
-          .filter((line) => line.ratio >= minLineRatio)
-          .map((line) => ({ text: polishGlyphText(line.text), y: (line.y0 + line.y1) / 2 })),
-        parseOptions,
-      ),
+/**
+ * 左右对比布局：同一屏里两块并排的装备面板
+ *
+ * 判断依据：含 Lv. 的行按左边缘聚成两簇，两簇的纵向范围明显重叠（并排而不是上下）。
+ * @returns {{left:{x0:number,x1:number}, right:{x0:number,x1:number}} | null}
+ */
+function detectComparison(lines, cfg, width) {
+  const candidates = lines.filter((line) => /Lv\.[\d]/.test(line.text) && line.total >= 6)
+  if (candidates.length < 4) return null
+
+  // 同一块面板的 Lv. 行左边缘基本对齐；两块面板会明显错开几百像素
+  const tolerance = cfg.affix?.compareGap ?? 24
+  const clusters = []
+  for (const line of [...candidates].sort((a, b) => a.x0 - b.x0)) {
+    const last = clusters[clusters.length - 1]
+    if (last && Math.abs(line.x0 - last.origin) <= tolerance) {
+      last.lines.push(line)
+      last.x1 = Math.max(last.x1, line.x1)
+      last.y0 = Math.min(last.y0, line.y0)
+      last.y1 = Math.max(last.y1, line.y1)
+    } else {
+      clusters.push({ lines: [line], origin: line.x0, x0: line.x0, x1: line.x1, y0: line.y0, y1: line.y1 })
     }
-    result.affixes = fuseAffixes([pass], {
-      dictionary: configuredDictionary(),
-      maxDistance: cfg.affix?.maxDistance ?? 2,
-      percentLimit: cfg.affix?.percentLimit ?? 100,
-    })
-    // 一行词条都没认出来（可能不是装备面板），交给 OCR 兜底
-    if (!result.affixes.length) return null
   }
+  if (clusters.length < 2) return null
 
-  return result
+  const left = clusters[0]
+  const right = clusters[clusters.length - 1]
+  const overlap = Math.min(left.y1, right.y1) - Math.max(left.y0, right.y0)
+  const minHeight = Math.min(left.y1 - left.y0, right.y1 - right.y0)
+  if (overlap < minHeight * 0.5) return null
+  if (left.lines.length < 2 || right.lines.length < 2) return null
+
+  const pad = (c) => ({ x0: Math.max(0, c.x0 - 10), x1: Math.min(width - 1, c.x1 + 10) })
+  return { left: pad(left), right: pad(right) }
 }
 
 /** 让字形通道的结果长得像 OCR 的结果，方便上层统一处理 */
@@ -137,9 +231,14 @@ function keepGlyphLine(text) {
  * ------------------------------------------------------------------ */
 
 async function analyzeWithOcr(buffer, cfg, options = {}) {
+  const signal = options.signal
+
+  assertNotCancelled(signal)
   const prep = await prepare(buffer, cfg.preprocess)
+  assertNotCancelled(signal)
+
   // 词条模式需要行坐标做跨通道对齐，所以统一要 blocks
-  const main = await recognize(prep.buffer, { lang: cfg.lang, psm: cfg.psm, detail: true })
+  const main = await recognize(prep.buffer, { lang: cfg.lang, psm: cfg.psm, detail: true, signal })
   const lines = cleanupLines(main.text)
   const result = { source: 'ocr', prep, main, lines, affixes: [] }
 
@@ -156,7 +255,9 @@ async function analyzeWithOcr(buffer, cfg, options = {}) {
   ]
 
   const runPass = async (lang, prepared) => {
-    const res = await recognize(prepared.buffer, { lang, psm: cfg.psm, detail: true })
+    // 每轮开始前检查一次：超时后剩下的轮次直接不跑
+    assertNotCancelled(signal)
+    const res = await recognize(prepared.buffer, { lang, psm: cfg.psm, detail: true, signal })
     passes.push({
       lang,
       scale: prepared.scale || 1,
@@ -169,6 +270,7 @@ async function analyzeWithOcr(buffer, cfg, options = {}) {
     if (cfg.affix?.fusion) {
       // 换一个放大倍数再认一遍：同一行不同尺度下的错误往往不重叠，投票能互补
       const level = cfg.preprocess?.maxScale ?? 3
+      assertNotCancelled(signal)
       const alt = await prepare(buffer, {
         ...cfg.preprocess,
         targetWidth: Math.round((cfg.preprocess?.targetWidth ?? 640) * (4 / 3)),
@@ -178,6 +280,8 @@ async function analyzeWithOcr(buffer, cfg, options = {}) {
       if (cfg.affix?.dualPass) await runPass('eng', alt)
     }
   } catch (err) {
+    // 取消不是「通道失败」：必须往上抛，否则会继续跑完剩下的轮次
+    if (isCancelled(err)) throw err
     logger?.warn?.(`[latale-ocr] 部分识别通道失败，使用已完成的通道：${err?.message || err}`)
   }
 

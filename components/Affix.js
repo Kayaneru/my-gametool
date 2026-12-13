@@ -207,7 +207,14 @@ function scoreOf(parsed) {
  */
 export function parseAffixLine(raw, options = {}) {
   const line = cleanupLine(raw)
-  const m = line.match(LV_RE)
+
+  // 行首常带小图标/边框残影（□ • · 〡 之类）。这些不是字母/汉字的前缀直接从「Lv.」起切；
+  // 前面如果是成句的文字（比如「需要超越等級: Lv.9999」）就不算，避免误判成词条。
+  const at = line.search(/Lv\.[\d]/)
+  const isJunk = (s) => /^[^A-Za-z0-9\u3400-\u9fff]*$/u.test(s)
+  const text = at > 0 && isJunk(line.slice(0, at)) ? line.slice(at) : line
+
+  const m = text.match(LV_RE)
   if (!m) return null
 
   const level = Number(m[1].slice(3))
