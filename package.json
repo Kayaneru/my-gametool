@@ -1,6 +1,6 @@
 {
   "name": "my-plugin-latale-ocr",
-  "version": "3.0.1",
+  "version": "3.1.1",
   "description": "Yunzai 装备截图识别插件（繁体中文 + 英文 / 数字 / 符号，离线）",
   "type": "module",
   "main": "index.js",

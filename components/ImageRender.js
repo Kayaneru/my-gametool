@@ -17,6 +17,8 @@ const PAD = 10
 const SCALE = 2
 const GAP = 22
 const SEG_GAP = 5
+// 词条本体与算式之间的间距（算式统一从这里开始，纵向对齐）
+const EXTRA_GAP = 12
 const HEADER_GAP = 6
 // 表头用亮橙 + 粗体，突出最重要的综合数值
 const HEADER_COLOR = [255, 109, 0]
@@ -237,16 +239,15 @@ export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, sca
     colors: pair.colors || segmentColors(image, pair.line),
   }))
 
-  // 每行按「等级 + 名称 + 数值 + 括号 (+ 综合贡献)」顺序排，段与段之间固定间距
-  const flowWidth = (segs, extra) => {
+  // 词条本体（等级+名称+数值+括号）单独算宽度；算式统一从固定的 x 开始，纵向对齐
+  const affixWidth = (segs) => {
     const parts = [segs.level, segs.name, segs.value, segs.bracket].filter(Boolean)
-    const base = parts.length ? parts.reduce((sum, part) => sum + textWidth(part), 0) + SEG_GAP * (parts.length - 1) : 0
-    return base + (extra ? SEG_GAP * 2 + textWidth(extra) : 0)
+    return parts.length ? parts.reduce((sum, part) => sum + textWidth(part), 0) + SEG_GAP * (parts.length - 1) : 0
   }
-  const colW = Math.max(
-    ...rows.map((row) => Math.max(flowWidth(row.current, row.currentExtra), flowWidth(row.reinforced, row.reinforcedExtra))),
-    80,
-  )
+  const affixW = Math.max(...rows.map((row) => Math.max(affixWidth(row.current), affixWidth(row.reinforced))), 80)
+  const extraW = Math.max(...rows.map((row) => Math.max(textWidth(row.currentExtra), textWidth(row.reinforcedExtra))), 0)
+  const extraX = extraW ? affixW + EXTRA_GAP : affixW
+  const colW = extraW ? extraX + extraW : affixW
 
   const leftName = '当前'
   const leftTag = currentTotal === undefined ? '' : `【${currentTotal}综合】`
@@ -267,22 +268,23 @@ export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, sca
   drawText(img, rightX, PAD, rightName, headColor, bold)
   if (rightTag) drawText(img, rightX + textWidth(rightName, bold) + HEADER_GAP, PAD, rightTag, headColor, bold)
 
-  const drawFlow = (x, y, segs, colors, bracketColor, extra) => {
+  const drawAffix = (x, y, segs, colors, bracketColor) => {
     let cx = x
     if (segs.level) cx = drawText(img, cx, y, segs.level, colors.level)
     if (segs.name) cx = drawText(img, cx + (cx > x ? SEG_GAP : 0), y, segs.name, colors.name)
     if (segs.value) cx = drawText(img, cx + SEG_GAP, y, segs.value, colors.value)
-    if (segs.bracket) cx = drawText(img, cx + SEG_GAP, y, segs.bracket, bracketColor)
-    if (extra) drawText(img, cx + SEG_GAP * 2, y, extra, EXTRA_COLOR)
+    if (segs.bracket) drawText(img, cx + SEG_GAP, y, segs.bracket, bracketColor)
   }
 
   rows.forEach((row, index) => {
     const top = PAD + HEADER_H + index * LINE_H
-    drawFlow(PAD, top, row.current, row.colors, row.colors.bracket, row.currentExtra)
+    drawAffix(PAD, top, row.current, row.colors, row.colors.bracket)
+    if (row.currentExtra) drawText(img, PAD + extraX, top, row.currentExtra, EXTRA_COLOR)
 
     const pct = Number(String(row.reinforced.bracket || '').replace(/[^\d.]/g, ''))
     const rule = bracketRule(pct)
-    drawFlow(PAD + colW + GAP, top, row.reinforced, row.colors, palette.get(rule.max) || rule.fallback, row.reinforcedExtra)
+    drawAffix(PAD + colW + GAP, top, row.reinforced, row.colors, palette.get(rule.max) || rule.fallback)
+    if (row.reinforcedExtra) drawText(img, PAD + colW + GAP + extraX, top, row.reinforcedExtra, EXTRA_COLOR)
   })
 
   return encodePng(upscale(img, scale))

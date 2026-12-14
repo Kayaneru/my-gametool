@@ -93,10 +93,7 @@ export class GameOcr extends plugin {
       })
 
       if (!dungeon) {
-        const lines = result.items.map((item, index) => {
-          const value = item.counted ? formulaText(item) : '无数值'
-          return `${index + 1}. ${item.text}   ${value}`
-        })
+        const lines = result.items.map(affixLine)
         const tail = rule.dungeons.length ? ['', NO_DUNGEON_TIP] : []
         return this.replyChunks(
           [`识别到 ${result.count} 条词条，综合数值：${result.total}`, '', ...lines, ...tail].join('\n'),
@@ -128,8 +125,8 @@ export class GameOcr extends plugin {
             )
       if (png && global.segment?.image) return this.reply(global.segment.image(png))
 
-      const currentBody = result.items.map((item, index) => `${index + 1}. ${item.text}   ${formula(item)}`)
-      const fullBody = fullResult.items.map((item, index) => `${index + 1}. ${item.text}   ${formula(item)}`)
+      const currentBody = result.items.map(affixLine)
+      const fullBody = fullResult.items.map(affixLine)
 
       return this.replyChunks(
         [
@@ -393,10 +390,17 @@ function numericValue(value) {
   return match ? Number(match[0]) : null
 }
 
-/** 计算明细：数值×权重=贡献，或 数值÷除数=贡献 */
+/** 计算明细：数值×权重=贡献，或 数值÷除数=贡献；权重为 0 时不显示算式 */
 function formulaText(item) {
   if (!item.counted) return '无数值'
+  if (item.op !== 'div' && item.weight === 0) return ''
   return `${item.value}${item.op === 'div' ? '÷' : '×'}${item.weight}=${item.contribution}`
+}
+
+/** 输出行：词条 + 可选算式 */
+function affixLine(item, index) {
+  const formula = formulaText(item)
+  return `${index + 1}. ${item.text}${formula ? `   ${formula}` : ''}`
 }
 
 /** 综合数值 = Σ(词条数值 × 权重) 或 Σ(词条数值 ÷ 除数) */
