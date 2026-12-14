@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { loadBank, loadVariants, applyVariants } from './GlyphBank.js'
-import { encodePng } from './ImagePrep.js'
+import { encodePng, decodePng } from './ImagePrep.js'
 import { pluginRoot } from '../model/path.js'
 
 /**
@@ -25,7 +25,7 @@ const HEADER_COLOR = [255, 109, 0]
 // 词条综合贡献值：灰黑，和词条本身的配色区分开
 const EXTRA_COLOR = [70, 70, 70]
 const LINE_H = 16
-const HEADER_H = 18
+const HEADER_H = 22
 
 const FALLBACK = { level: [190, 120, 0], name: [30, 63, 143], value: [122, 43, 191], bracket: [192, 57, 43] }
 
@@ -71,14 +71,10 @@ function normalGlyphs() {
   return glyphs().normal
 }
 
-/** 表头用粗体；粗体里缺字时退回常规体 */
-function boldMap() {
-  const { normal, bold } = glyphs()
-  return { get: (ch) => bold.get(ch) || normal.get(ch) }
-}
-
 /** 数学符号要按「中轴」居中，不能贴基线（= × ÷ 之类贴底会像下划线） */
 const CENTERED = new Set(['=', '×', '÷', '≈', '≠', '≤', '≥', '±', '·', '-'])
+// 括号按文字中线居中（默认会贴基线，看起来偏低）
+const BRACKET_CHARS = new Set(['[', ']', '【', '】'])
 const isCjk = (ch) => /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/.test(ch || '')
 
 /** 位图行：库里的 rows 是 Buffer，解码出来的字形是 Uint8Array，两种都兼容 */
@@ -105,7 +101,7 @@ function drawGlyph(img, x, y, glyph, color) {
 }
 
 /** 画一段文字（带基线对齐），返回结束 x；map 不传时用常规体 */
-function drawText(img, x, y, text, color, map = normalGlyphs()) {
+function drawText(img, x, y, text, color, map = normalGlyphs(), centerChars = null) {
   let cx = x
   for (const ch of String(text)) {
     if (ch === ' ') {
@@ -117,7 +113,13 @@ function drawText(img, x, y, text, color, map = normalGlyphs()) {
       cx += 5
       continue
     }
-    const dy = isCjk(ch) ? 11 - glyph.h : CENTERED.has(ch) ? Math.round((11 - glyph.h) / 2) : 10 - glyph.h
+    const dy = centerChars?.has(ch)
+      ? Math.round((11 - glyph.h) / 2)
+      : isCjk(ch)
+        ? 11 - glyph.h
+        : CENTERED.has(ch)
+          ? Math.round((11 - glyph.h) / 2)
+          : 10 - glyph.h
     drawGlyph(img, cx, y + dy, glyph, color)
     cx += glyph.w + 1
   }
@@ -135,6 +137,88 @@ function textWidth(text, map = normalGlyphs()) {
     width += glyph ? glyph.w + 1 : 5
   }
   return width
+}
+
+/* ------------------------------------------------------------------ *
+ * 表头 / 算式用的 UI 字体（微软雅黑，预渲染成 24px 图集）
+ * 词条本体仍用游戏点阵字，只有这两块换成平滑字体。
+ * ------------------------------------------------------------------ */
+
+let uiCache = null
+
+function uiFont() {
+  if (uiCache) return uiCache
+  const dir = path.resolve(pluginRoot, 'resources/ui')
+  const img = decodePng(fs.readFileSync(path.join(dir, 'ui-font.png')))
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'ui-font.json'), 'utf-8'))
+  uiCache = { img, chars: meta.chars, size: meta.size, cell: meta.cell }
+  return uiCache
+}
+
+/** 双线性采样图集 alpha */
+function sampleAlpha(img, sx, sy) {
+  const x0 = Math.max(0, Math.min(img.width - 1, Math.floor(sx)))
+  const y0 = Math.max(0, Math.min(img.height - 1, Math.floor(sy)))
+  const x1 = Math.min(img.width - 1, x0 + 1)
+  const y1 = Math.min(img.height - 1, y0 + 1)
+  const fx = sx - x0
+  const fy = sy - y0
+  const alpha = (x, y) => img.data[(y * img.width + x) * 4 + 3]
+  const top = alpha(x0, y0) * (1 - fx) + alpha(x1, y0) * fx
+  const bottom = alpha(x0, y1) * (1 - fx) + alpha(x1, y1) * fx
+  return top * (1 - fy) + bottom * fy
+}
+
+/** UI 文字宽度（像素），k 为图集缩放倍数 */
+function uiWidth(text, k = 1) {
+  const { chars, size } = uiFont()
+  let width = 0
+  for (const ch of String(text)) {
+    if (ch === ' ') {
+      width += size * 0.35
+      continue
+    }
+    width += chars[ch]?.adv ?? size * 0.6
+  }
+  return width * k
+}
+
+/** 把 UI 文字画到独立图层上（y 是图集单元顶部） */
+function drawUiText(layer, x, y, text, color, k = 1) {
+  const { img, chars, size } = uiFont()
+  let pen = x
+  for (const ch of String(text)) {
+    if (ch === ' ') {
+      pen += size * 0.35 * k
+      continue
+    }
+    const glyph = chars[ch]
+    if (!glyph) {
+      pen += size * 0.6 * k
+      continue
+    }
+    const dw = Math.max(1, Math.round(glyph.w * k))
+    const dh = Math.max(1, Math.round(glyph.h * k))
+    const ox = Math.round(pen + glyph.dx * k)
+    const oy = Math.round(y + glyph.dy * k)
+    for (let dy = 0; dy < dh; dy++) {
+      for (let dx = 0; dx < dw; dx++) {
+        const sx = glyph.sx + ((dx + 0.5) * glyph.w) / dw - 0.5
+        const sy = glyph.sy + ((dy + 0.5) * glyph.h) / dh - 0.5
+        const alpha = sampleAlpha(img, sx, sy) / 255
+        if (alpha <= 0.02) continue
+        const px = ox + dx
+        const py = oy + dy
+        if (px < 0 || py < 0 || px >= layer.width || py >= layer.height) continue
+        const i = (py * layer.width + px) * 4
+        layer.data[i] = color[0]
+        layer.data[i + 1] = color[1]
+        layer.data[i + 2] = color[2]
+        layer.data[i + 3] = Math.max(layer.data[i + 3], Math.round(alpha * 255))
+      }
+    }
+    pen += glyph.adv * k
+  }
 }
 
 /** 把一行词条拆成 等级 / 名称 / 数值 / 括号 四段 */
@@ -230,6 +314,8 @@ function bracketPalette(pairs) {
  */
 export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, scale = SCALE }) {
   if (!pairs.length) return null
+  const S = scale || 1
+  const k = S / 2 // 图集按 24px 生成，正好对应默认 2 倍
 
   const rows = pairs.map((pair) => ({
     current: splitSegments(pair.current),
@@ -245,7 +331,10 @@ export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, sca
     return parts.length ? parts.reduce((sum, part) => sum + textWidth(part), 0) + SEG_GAP * (parts.length - 1) : 0
   }
   const affixW = Math.max(...rows.map((row) => Math.max(affixWidth(row.current), affixWidth(row.reinforced))), 80)
-  const extraW = Math.max(...rows.map((row) => Math.max(textWidth(row.currentExtra), textWidth(row.reinforcedExtra))), 0)
+  const extraW = Math.max(
+    ...rows.map((row) => Math.max(uiWidth(row.currentExtra, k), uiWidth(row.reinforcedExtra, k)) / S),
+    0,
+  )
   const extraX = extraW ? affixW + EXTRA_GAP : affixW
   const colW = extraW ? extraX + extraW : affixW
 
@@ -253,59 +342,95 @@ export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, sca
   const leftTag = currentTotal === undefined ? '' : `【${currentTotal}综合】`
   const rightName = '强化满'
   const rightTag = reinforcedTotal === undefined ? '' : `【${reinforcedTotal}综合】`
-  const bold = boldMap()
-  const headerWidth = (name, tag) => textWidth(name, bold) + (tag ? HEADER_GAP + textWidth(tag, bold) : 0)
+  const headerW = (name, tag) => uiWidth(name + tag, k) / S
+  const headerSpan = headerW(leftName, leftTag) + GAP + headerW(rightName, rightTag)
 
   const palette = bracketPalette(pairs)
-  const height = PAD * 2 + HEADER_H + LINE_H * rows.length
-  const width = PAD * 2 + Math.max(colW * 2 + GAP, headerWidth(leftName, leftTag) + GAP + headerWidth(rightName, rightTag))
+  const height1x = PAD * 2 + HEADER_H + LINE_H * rows.length
+  const width1x = Math.ceil(PAD * 2 + Math.max(colW * 2 + GAP, headerSpan))
 
-  const img = { width, height, data: new Uint8Array(width * height * 4).fill(255) }
+  // 底层：游戏点阵字（1 倍渲染，最后放大 S 倍）
+  const base = { width: width1x, height: height1x, data: new Uint8Array(width1x * height1x * 4).fill(255) }
+  // UI 层：表头和算式，直接按最终分辨率画（平滑字体）
+  const layer = {
+    width: width1x * S,
+    height: height1x * S,
+    data: new Uint8Array(width1x * height1x * S * S * 4),
+  }
+
   const rightX = PAD + colW + GAP
-  const headColor = HEADER_COLOR
-  drawText(img, PAD, PAD, leftName, headColor, bold)
-  if (leftTag) drawText(img, PAD + textWidth(leftName, bold) + HEADER_GAP, PAD, leftTag, headColor, bold)
-  drawText(img, rightX, PAD, rightName, headColor, bold)
-  if (rightTag) drawText(img, rightX + textWidth(rightName, bold) + HEADER_GAP, PAD, rightTag, headColor, bold)
+  const uiBase = (() => {
+    const glyph = uiFont().chars['0']
+    return glyph ? glyph.dy + glyph.h : uiFont().size * 0.8
+  })()
+  // 让 UI 文字的基线落在和点阵字一样的基线上（点阵数字底边在 1 倍坐标的 top+10）
+  const baselineY = (top) => (top + 10) * S - uiBase * k
+  const headerY = baselineY(PAD + 3)
+  // 表头的墨水左边缘要对齐词条的「Lv.」（图集字形带左侧留白，画的时候补回来）
+  const inkX = (x, text) => x - Math.round((uiFont().chars[String(text)[0]]?.dx ?? 0) * k)
+  drawUiText(layer, inkX(PAD * S, leftName), headerY, leftName, HEADER_COLOR, k)
+  if (leftTag) {
+    drawUiText(layer, inkX(PAD * S, leftName) + uiWidth(leftName, k) + HEADER_GAP * S, headerY, leftTag, HEADER_COLOR, k)
+  }
+  drawUiText(layer, inkX(rightX * S, rightName), headerY, rightName, HEADER_COLOR, k)
+  if (rightTag) {
+    drawUiText(
+      layer,
+      inkX(rightX * S, rightName) + uiWidth(rightName, k) + HEADER_GAP * S,
+      headerY,
+      rightTag,
+      HEADER_COLOR,
+      k,
+    )
+  }
 
   const drawAffix = (x, y, segs, colors, bracketColor) => {
     let cx = x
-    if (segs.level) cx = drawText(img, cx, y, segs.level, colors.level)
-    if (segs.name) cx = drawText(img, cx + (cx > x ? SEG_GAP : 0), y, segs.name, colors.name)
-    if (segs.value) cx = drawText(img, cx + SEG_GAP, y, segs.value, colors.value)
-    if (segs.bracket) drawText(img, cx + SEG_GAP, y, segs.bracket, bracketColor)
+    if (segs.level) cx = drawText(base, cx, y, segs.level, colors.level)
+    if (segs.name) cx = drawText(base, cx + (cx > x ? SEG_GAP : 0), y, segs.name, colors.name)
+    if (segs.value) cx = drawText(base, cx + SEG_GAP, y, segs.value, colors.value)
+    if (segs.bracket) drawText(base, cx + SEG_GAP, y, segs.bracket, bracketColor, undefined, BRACKET_CHARS)
   }
 
   rows.forEach((row, index) => {
     const top = PAD + HEADER_H + index * LINE_H
-    drawAffix(PAD, top, row.current, row.colors, row.colors.bracket)
-    if (row.currentExtra) drawText(img, PAD + extraX, top, row.currentExtra, EXTRA_COLOR)
+    const rowY = baselineY(top)
+    const currentPct = Number(String(row.current.bracket || '').replace(/[^\d.]/g, ''))
+    const currentRule = bracketRule(currentPct)
+    drawAffix(PAD, top, row.current, row.colors, palette.get(currentRule.max) || currentRule.fallback)
+    if (row.currentExtra) drawUiText(layer, (PAD + extraX) * S, rowY, row.currentExtra, EXTRA_COLOR, k)
 
     const pct = Number(String(row.reinforced.bracket || '').replace(/[^\d.]/g, ''))
     const rule = bracketRule(pct)
-    drawAffix(PAD + colW + GAP, top, row.reinforced, row.colors, palette.get(rule.max) || rule.fallback)
-    if (row.reinforcedExtra) drawText(img, PAD + colW + GAP + extraX, top, row.reinforcedExtra, EXTRA_COLOR)
+    drawAffix(rightX, top, row.reinforced, row.colors, palette.get(rule.max) || rule.fallback)
+    if (row.reinforcedExtra) drawUiText(layer, (rightX + extraX) * S, rowY, row.reinforcedExtra, EXTRA_COLOR, k)
   })
 
-  return encodePng(upscale(img, scale))
+  return encodePng(compose(base, layer, S))
 }
 
-/** 最近邻整数放大：像素字放大后仍是方块，不会糊 */
-function upscale(img, factor) {
-  if (!factor || factor === 1) return img
-  const width = img.width * factor
-  const height = img.height * factor
+/** 把 1 倍底层放大 S 倍，再把 UI 层叠上去（UI 层是抗锯齿的，保持平滑） */
+function compose(base, layer, factor) {
+  const width = layer.width
+  const height = layer.height
   const data = new Uint8Array(width * height * 4)
   for (let y = 0; y < height; y++) {
-    const sy = Math.floor(y / factor)
+    const sy = Math.min(base.height - 1, Math.floor(y / factor))
     for (let x = 0; x < width; x++) {
-      const sx = Math.floor(x / factor)
-      const s = (sy * img.width + sx) * 4
-      const d = (y * width + x) * 4
-      data[d] = img.data[s]
-      data[d + 1] = img.data[s + 1]
-      data[d + 2] = img.data[s + 2]
-      data[d + 3] = 255
+      const sx = Math.min(base.width - 1, Math.floor(x / factor))
+      const b = (sy * base.width + sx) * 4
+      const i = (y * width + x) * 4
+      const a = layer.data[i + 3] / 255
+      if (a <= 0) {
+        data[i] = base.data[b]
+        data[i + 1] = base.data[b + 1]
+        data[i + 2] = base.data[b + 2]
+      } else {
+        data[i] = Math.round(layer.data[i] * a + base.data[b] * (1 - a))
+        data[i + 1] = Math.round(layer.data[i + 1] * a + base.data[b + 1] * (1 - a))
+        data[i + 2] = Math.round(layer.data[i + 2] * a + base.data[b + 2] * (1 - a))
+      }
+      data[i + 3] = 255
     }
   }
   return { width, height, data }
