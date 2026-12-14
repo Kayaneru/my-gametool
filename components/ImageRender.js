@@ -312,7 +312,7 @@ function bracketPalette(pairs) {
  * @param {number} [opts.currentTotal] 当前综合数值（写在左列表头括号里）
  * @param {number} [opts.reinforcedTotal] 强化满综合数值（写在右列表头括号里）
  */
-export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, scale = SCALE }) {
+export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, scale = SCALE, single = false }) {
   if (!pairs.length) return null
   const S = scale || 1
   const k = S / 2 // 图集按 24px 生成，正好对应默认 2 倍
@@ -330,24 +330,33 @@ export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, sca
     const parts = [segs.level, segs.name, segs.value, segs.bracket].filter(Boolean)
     return parts.length ? parts.reduce((sum, part) => sum + textWidth(part), 0) + SEG_GAP * (parts.length - 1) : 0
   }
-  const affixW = Math.max(...rows.map((row) => Math.max(affixWidth(row.current), affixWidth(row.reinforced))), 80)
+  const affixW = Math.max(
+    ...rows.map((row) => (single ? affixWidth(row.current) : Math.max(affixWidth(row.current), affixWidth(row.reinforced)))),
+    80,
+  )
   const extraW = Math.max(
-    ...rows.map((row) => Math.max(uiWidth(row.currentExtra, k), uiWidth(row.reinforcedExtra, k)) / S),
+    ...rows.map((row) =>
+      single
+        ? uiWidth(row.currentExtra, k) / S
+        : Math.max(uiWidth(row.currentExtra, k), uiWidth(row.reinforcedExtra, k)) / S,
+    ),
     0,
   )
   const extraX = extraW ? affixW + EXTRA_GAP : affixW
   const colW = extraW ? extraX + extraW : affixW
 
-  const leftName = '当前'
+  const leftName = single ? '当前（满强化）' : '当前'
   const leftTag = currentTotal === undefined ? '' : `【${currentTotal}综合】`
   const rightName = '强化满'
   const rightTag = reinforcedTotal === undefined ? '' : `【${reinforcedTotal}综合】`
   const headerW = (name, tag) => uiWidth(name + tag, k) / S
-  const headerSpan = headerW(leftName, leftTag) + GAP + headerW(rightName, rightTag)
+  const headerSpan = single
+    ? headerW(leftName, leftTag)
+    : headerW(leftName, leftTag) + GAP + headerW(rightName, rightTag)
 
   const palette = bracketPalette(pairs)
   const height1x = PAD * 2 + HEADER_H + LINE_H * rows.length
-  const width1x = Math.ceil(PAD * 2 + Math.max(colW * 2 + GAP, headerSpan))
+  const width1x = Math.ceil(PAD * 2 + Math.max(single ? colW : colW * 2 + GAP, headerSpan))
 
   // 底层：游戏点阵字（1 倍渲染，最后放大 S 倍）
   const base = { width: width1x, height: height1x, data: new Uint8Array(width1x * height1x * 4).fill(255) }
@@ -372,16 +381,18 @@ export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, sca
   if (leftTag) {
     drawUiText(layer, inkX(PAD * S, leftName) + uiWidth(leftName, k) + HEADER_GAP * S, headerY, leftTag, HEADER_COLOR, k)
   }
-  drawUiText(layer, inkX(rightX * S, rightName), headerY, rightName, HEADER_COLOR, k)
-  if (rightTag) {
-    drawUiText(
-      layer,
-      inkX(rightX * S, rightName) + uiWidth(rightName, k) + HEADER_GAP * S,
-      headerY,
-      rightTag,
-      HEADER_COLOR,
-      k,
-    )
+  if (!single) {
+    drawUiText(layer, inkX(rightX * S, rightName), headerY, rightName, HEADER_COLOR, k)
+    if (rightTag) {
+      drawUiText(
+        layer,
+        inkX(rightX * S, rightName) + uiWidth(rightName, k) + HEADER_GAP * S,
+        headerY,
+        rightTag,
+        HEADER_COLOR,
+        k,
+      )
+    }
   }
 
   const drawAffix = (x, y, segs, colors, bracketColor) => {
@@ -402,8 +413,10 @@ export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, sca
 
     const pct = Number(String(row.reinforced.bracket || '').replace(/[^\d.]/g, ''))
     const rule = bracketRule(pct)
-    drawAffix(rightX, top, row.reinforced, row.colors, palette.get(rule.max) || rule.fallback)
-    if (row.reinforcedExtra) drawUiText(layer, (rightX + extraX) * S, rowY, row.reinforcedExtra, EXTRA_COLOR, k)
+    if (!single) {
+      drawAffix(rightX, top, row.reinforced, row.colors, palette.get(rule.max) || rule.fallback)
+      if (row.reinforcedExtra) drawUiText(layer, (rightX + extraX) * S, rowY, row.reinforcedExtra, EXTRA_COLOR, k)
+    }
   })
 
   return encodePng(compose(base, layer, S))

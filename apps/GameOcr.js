@@ -104,6 +104,9 @@ export class GameOcr extends plugin {
       const full = reinforceAffixes(analysis.affixes, target)
       const fullResult = scoreAffixes(full.affixes, weights)
 
+      // 所有词条都已经满级：不用再做「当前 / 强化满」两列对比
+      const maxed = analysis.affixes.every((item) => (Number(item.level) || 0) >= full.maxLevel)
+
       // 计算明细：数值×权重=贡献
       const formula = (item) => (item.counted ? formulaText(item) : '无数值')
       const extras = {
@@ -119,14 +122,26 @@ export class GameOcr extends plugin {
               full,
               {
                 currentTotal: result.total,
-                reinforcedTotal: fullResult.total,
+                reinforcedTotal: maxed ? undefined : fullResult.total,
               },
               extras,
+              maxed,
             )
       if (png && global.segment?.image) return this.reply(global.segment.image(png))
 
       const currentBody = result.items.map(affixLine)
       const fullBody = fullResult.items.map(affixLine)
+
+      if (maxed) {
+        return this.replyChunks(
+          [
+            `识别到 ${result.count} 条词条（${target.name}${target.label ? ` · ${target.label}` : ''} · 已满级 Lv.${full.maxLevel}）`,
+            `综合数值：${result.total}`,
+            '',
+            ...currentBody,
+          ].join('\n'),
+        )
+      }
 
       return this.replyChunks(
         [
@@ -155,7 +170,7 @@ export class GameOcr extends plugin {
    * 两列都用同一套点阵字重绘，字距统一；没有字形数据或失败时返回 null，由调用方退回文本。
    * totals 传了 currentTotal / reinforcedTotal 时，会写进两列表头的括号里。
    */
-  async renderPairs(buffer, analysis, full, totals = {}, extras = {}) {
+  async renderPairs(buffer, analysis, full, totals = {}, extras = {}, single = false) {
     try {
       const lines = analysis.glyph?.lines
       if (!lines?.length) return null
@@ -186,7 +201,7 @@ export class GameOcr extends plugin {
         }
       })
 
-      return renderCompare({ image, pairs, scale: Config.get().output?.imageScale ?? 2, ...totals })
+      return renderCompare({ image, pairs, single, scale: Config.get().output?.imageScale ?? 2, ...totals })
     } catch (err) {
       logger?.warn?.(`[latale-ocr] 生成对比图失败：${err?.message || err}`)
       return null
