@@ -46,7 +46,7 @@ export async function analyze(buffer, cfg = Config.get(), options = {}) {
 
 let bankCache = { key: '', banks: null }
 
-function getBanks(cfg) {
+export function getBanks(cfg) {
   const dir = cfg.glyph?.dir
     ? path.isAbsolute(cfg.glyph.dir)
       ? cfg.glyph.dir
@@ -129,26 +129,40 @@ async function tryGlyph(buffer, cfg, options = {}) {
 
   let { decoded, coverage, affixes, region } = best
 
-  // 左右对比布局：把目标那一侧单独裁出来再认一遍，避免两边文字互相干扰
+  // 左右对比布局：把两侧分别裁出来解码；命令需要同时拿到两件装备
   const compare = options.affix ? detectComparison(decoded.lines, cfg, image.width) : null
+  let comparison = null
   if (compare) {
-    const side = cfg.affix?.compareSide ?? 'left'
-    const targets = side === 'both' ? [compare.left, compare.right] : [side === 'right' ? compare.right : compare.left]
-    const parts = []
-    for (const target of targets) {
+    const sides = {}
+    for (const [key, target] of Object.entries(compare)) {
       const sub = decodeImage(image, banks, { ...(cfg.glyph || {}), crop: target })
       if (!sub.total) continue
       const subCoverage = sub.matched / sub.total
       if (subCoverage < minCoverage) continue
       const subAffixes = parseFrom(sub.lines)
       if (!subAffixes.length) continue
-      parts.push({ sub, coverage: subCoverage, affixes: subAffixes })
+      sides[key] = {
+        side: key,
+        affixes: subAffixes,
+        glyphLines: sub.lines,
+        coverage: subCoverage,
+        title: titleFromLines(sub.lines) || extractTitle(image, target, banks, cfg),
+        region: target,
+      }
     }
-    if (parts.length) {
-      decoded = { lines: parts.flatMap((part) => part.sub.lines) }
-      coverage = parts.reduce((sum, part) => sum + part.coverage, 0) / parts.length
-      affixes = parts.flatMap((part) => part.affixes)
-      region = { x0: Math.min(...targets.map((t) => t.x0)), x1: Math.max(...targets.map((t) => t.x1)) }
+    if (sides.left || sides.right) {
+      comparison = sides
+      const preferred = cfg.affix?.compareSide ?? 'left'
+      const keys = preferred === 'both' ? ['left', 'right'] : [preferred === 'right' ? 'right' : 'left']
+      const parts = keys.map((key) => sides[key]).filter(Boolean)
+      const chosen = parts.length ? parts : Object.values(sides)
+      decoded = { lines: chosen.flatMap((part) => part.glyphLines) }
+      coverage = chosen.reduce((sum, part) => sum + part.coverage, 0) / chosen.length
+      affixes = chosen.flatMap((part) => part.affixes)
+      region = {
+        x0: Math.min(...chosen.map((part) => part.region.x0)),
+        x1: Math.max(...chosen.map((part) => part.region.x1)),
+      }
     }
   }
   const lines = decoded.lines.map((line) => polishGlyphText(line.text)).filter((line) => keepGlyphLine(line))
@@ -164,7 +178,8 @@ async function tryGlyph(buffer, cfg, options = {}) {
     },
     lines: lines.filter((line) => line.trim()),
     affixes,
-    title: extractTitle(image, region, banks, cfg),
+    title: titleFromLines(decoded.lines) || extractTitle(image, region, banks, cfg),
+    comparison,
   }
 }
 
@@ -184,6 +199,18 @@ function getTitleBanks(banks) {
  * 标题行常和右上角的徽标/边框粘在一起，整图按行切时会被并进一大块而丢掉；
  * 这里只取面板顶部的窄条重新解码，标题就能干净地切出来。
  */
+/** 从一组已解码行里取装备标题（最上面那行装备名）；没解出来就返回空串 */
+function titleFromLines(lines) {
+  for (const line of lines) {
+    const text = polishGlyphText(line?.text)
+    if (!text) continue
+    if (/需要超越|強化耐久|鑲嵌屬性|封印中/.test(text)) break
+    if (/^[\[［【（(]/.test(text)) continue
+    if ((text.match(/[\u3400-\u9fff]/g) || []).length >= 2) return text
+  }
+  return ''
+}
+
 function extractTitle(image, region, banks, cfg) {
   const { width, height, data } = image
   const x0 = Math.max(0, region?.x0 ?? 0)
@@ -215,16 +242,32 @@ function extractTitle(image, region, banks, cfg) {
   if (stripHeight < 8) return ''
   const strip = { width, height: stripHeight, data: data.subarray(start * width * 4, (start + stripHeight) * width * 4) }
 
-  try {
-    const decoded = decodeImage(strip, getTitleBanks(banks), { ...(cfg.glyph || {}), crop: { x0, x1 } })
-    for (const line of decoded.lines) {
+  // 标题可能命中常规体、粗体或描边版，而误命中时「拆碎的字形」也可能拼出很高的命中率。
+  // 逐个字库单独解，优先取真正含有汉字/字母、字符数更多且拆得最少的那一行。
+  let best = null
+  for (const bank of getTitleBanks(banks)) {
+    try {
+      const decoded = decodeImage(strip, [bank], { ...(cfg.glyph || {}), crop: { x0, x1 } })
+      const line = decoded.lines.find((item) => {
+        const text = polishGlyphText(item.text)
+        return /[\u3400-\u9fffA-Za-z]/.test(text)
+      })
+      if (!line) continue
       const text = polishGlyphText(line.text)
-      if (/[\u3400-\u9fffA-Za-z]/.test(text)) return text
+      const letters = (text.match(/[\u3400-\u9fffA-Za-z]/g) || []).length
+      const ratio = Number.isFinite(line.ratio) ? line.ratio : 0
+      const total = Number.isFinite(line.total) ? line.total : Infinity
+      const better =
+        !best ||
+        letters > best.letters ||
+        (letters === best.letters && ratio > best.ratio) ||
+        (letters === best.letters && ratio === best.ratio && total < best.total)
+      if (better) best = { text, letters, ratio, total }
+    } catch {
+      /* 某个字重解不出来就试下一个 */
     }
-  } catch {
-    /* 标题解不出来不影响主流程 */
   }
-  return ''
+  return best?.text || ''
 }
 
 /**

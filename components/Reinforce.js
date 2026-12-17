@@ -42,7 +42,8 @@ const TEMPLATE = `# 强化满数值估算（config/reinforce.yaml）
 #   选增量：副本 growth，被匹配到的 pieces.growth 覆盖
 #   满级：  全局 maxLevel → 副本 maxLevel → piece maxLevel（就近覆盖）
 #   增量：  数字 = 每级固定；数组 = 逐级累加；未列出的词条用 default
-#   百分比：强化满数值 ÷ fullValues 向下取整；没配 fullValues 的词条保持识别到的原括号
+#   百分比：强化满数值 ÷ fullValues 向下取整；没配 fullValues 的词条保持原样
+#           原词条没有括号时，只要配了 fullValues，也会补算并显示百分比
 #
 # 改完下一次命令即生效，不用重启 bot。
 
@@ -277,12 +278,12 @@ function fullValueOf(fullValues, name, isPercent) {
 }
 
 /**
- * 用配置的满值重算括号里的百分比：强化满数值 ÷ 满值
- * 原词条没有括号百分比、或没配满值时，保持原样。
+ * 用配置的满值重算括号里的百分比：强化满数值 ÷ 满值。
+ * 没配满值时保持原样；原词条没有括号百分比时，只要有满值也会补上。
  */
 function withFullBracket(affix, fullValues) {
   const value = splitValue(affix.value)
-  if (!value || !affix.bracket || affix.bracket.value === null || affix.bracket.value === undefined) return affix
+  if (!value) return affix
   const full = fullValueOf(fullValues, affix.name, !!value.percent)
   if (!full) return affix
   // 百分比向下取整（不四舍五入），最高 100%

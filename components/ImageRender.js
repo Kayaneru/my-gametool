@@ -305,58 +305,163 @@ function bracketPalette(pairs) {
   return found
 }
 
+/** 战力数字（图片）：与文字输出保持同样的取舍 */
+function formatPower(value) {
+  if (!Number.isFinite(value)) return '-'
+  const rounded = Math.round(value * 10) / 10
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+}
+
+/**
+ * 表头中括号内容：依次为 战力 / 直接 / 召唤 / 评分 / 综合。
+ * 中括号后面再附「（召唤权重 X）」，如
+ * 【317680战力 230000直接 280000召唤 123.4评分 53175综合】（召唤权重 0.5）
+ */
+function headerTag(total, power, powerDirect, powerSummon, score, summonWeight) {
+  const parts = []
+  if (Number.isFinite(power)) parts.push(`${formatPower(power)}战力`)
+  if (Number.isFinite(powerDirect)) parts.push(`${formatPower(powerDirect)}直接`)
+  if (Number.isFinite(powerSummon)) parts.push(`${formatPower(powerSummon)}召唤`)
+  if (Number.isFinite(score)) parts.push(`${formatScore(score)}评分`)
+  if (total !== undefined && total !== null) parts.push(`${total}综合`)
+  if (!parts.length) return ''
+  const body = `【${parts.join(' ')}】`
+  return Number.isFinite(summonWeight) ? `${body}（召唤权重 ${formatWeight(summonWeight)}）` : body
+}
+
+/** 评分权重（图片）：保留最多 4 位小数，整数/末尾 0 不显示 */
+function formatWeight(value) {
+  if (!Number.isFinite(value)) return '-'
+  return String(Math.round(value * 10000) / 10000)
+}
+
+/** 评分数字（图片）：保留最多 2 位小数，整数/末尾 0 不显示 */
+function formatScore(value) {
+  if (!Number.isFinite(value)) return '-'
+  return String(Math.round(value * 100) / 100)
+}
+
 /**
  * @param {object} opts
  * @param {{width:number,height:number,data:Uint8Array}} opts.image 原图（用来取色）
  * @param {Array<{line:object, current:string, reinforced:string}>} opts.pairs
- * @param {number} [opts.currentTotal] 当前综合数值（写在左列表头括号里）
- * @param {number} [opts.reinforcedTotal] 强化满综合数值（写在右列表头括号里）
+ * @param {number} [opts.currentTotal] 当前综合数值（写在左列表头中括号里）
+ * @param {number} [opts.reinforcedTotal] 强化满综合数值（写在右列表头中括号里）
+ * @param {number} [opts.currentPower] 当前装备提供的战力（写在左列表头中括号里）
+ * @param {number} [opts.reinforcedPower] 强化满装备提供的战力（写在右列表头中括号里）
+ * @param {number} [opts.currentScore] 当前装备评分（写在左列表头中括号里）
+ * @param {number} [opts.reinforcedScore] 强化满装备评分（写在右列表头中括号里）
+ * @param {number} [opts.summonWeight] 召唤攻击评分权重（写在表头中括号后面的括号里）
  */
-export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, scale = SCALE, single = false }) {
-  if (!pairs.length) return null
+export function renderCompare(opts) {
+  return renderCompareSections({
+    image: opts.image,
+    sections: [
+      {
+        pairs: opts.pairs,
+        currentTotal: opts.currentTotal,
+        reinforcedTotal: opts.reinforcedTotal,
+        currentPower: opts.currentPower,
+        currentPowerDirect: opts.currentPowerDirect,
+        currentPowerSummon: opts.currentPowerSummon,
+        currentScore: opts.currentScore,
+        summonWeight: opts.summonWeight,
+        reinforcedPower: opts.reinforcedPower,
+        reinforcedPowerDirect: opts.reinforcedPowerDirect,
+        reinforcedPowerSummon: opts.reinforcedPowerSummon,
+        reinforcedScore: opts.reinforcedScore,
+        single: opts.single,
+        singleLabel: opts.singleLabel,
+      },
+    ],
+    scale: opts.scale,
+  })
+}
+
+/**
+ * 一次渲染一张或多张装备对比图，所有区块共用同一套列宽：
+ * 左侧词条起点、词条后的算式起点、右侧「强化满」起点在上下多个装备之间都左对齐。
+ * 每段都支持单列模式（没有副本 / 已满级时只显示当前）。
+ */
+export function renderCompareSections({ image, sections, scale = SCALE, gap = 8 }) {
+  const prepared = (sections || [])
+    .filter((section) => section?.pairs?.length)
+    .map((section) => ({
+      ...section,
+      single: Boolean(section.single),
+      rows: section.pairs.map((pair) => ({
+        current: splitSegments(pair.current),
+        reinforced: splitSegments(pair.reinforced),
+        currentExtra: pair.currentExtra || '',
+        reinforcedExtra: pair.reinforcedExtra || '',
+        colors: pair.colors || segmentColors(image, pair.line),
+      })),
+    }))
+  if (!prepared.length) return null
+
   const S = scale || 1
   const k = S / 2 // 图集按 24px 生成，正好对应默认 2 倍
 
-  const rows = pairs.map((pair) => ({
-    current: splitSegments(pair.current),
-    reinforced: splitSegments(pair.reinforced),
-    currentExtra: pair.currentExtra || '',
-    reinforcedExtra: pair.reinforcedExtra || '',
-    colors: pair.colors || segmentColors(image, pair.line),
-  }))
-
-  // 词条本体（等级+名称+数值+括号）单独算宽度；算式统一从固定的 x 开始，纵向对齐
   const affixWidth = (segs) => {
     const parts = [segs.level, segs.name, segs.value, segs.bracket].filter(Boolean)
     return parts.length ? parts.reduce((sum, part) => sum + textWidth(part), 0) + SEG_GAP * (parts.length - 1) : 0
   }
-  const affixW = Math.max(
-    ...rows.map((row) => (single ? affixWidth(row.current) : Math.max(affixWidth(row.current), affixWidth(row.reinforced)))),
-    80,
-  )
-  const extraW = Math.max(
-    ...rows.map((row) =>
-      single
-        ? uiWidth(row.currentExtra, k) / S
-        : Math.max(uiWidth(row.currentExtra, k), uiWidth(row.reinforcedExtra, k)) / S,
-    ),
-    0,
-  )
+
+  // 所有区块一起算列宽，保证上下多个装备使用同一套左对齐位置
+  let affixW = 80
+  let extraW = 0
+  for (const section of prepared) {
+    for (const row of section.rows) {
+      affixW = Math.max(affixW, affixWidth(row.current), section.single ? 0 : affixWidth(row.reinforced))
+      extraW = Math.max(
+        extraW,
+        uiWidth(row.currentExtra, k) / S,
+        section.single ? 0 : uiWidth(row.reinforcedExtra, k) / S,
+      )
+    }
+  }
   const extraX = extraW ? affixW + EXTRA_GAP : affixW
   const colW = extraW ? extraX + extraW : affixW
+  // 右列必须落在整数像素上：extraW 可能是小数，若 rightX 带小数，
+  // 点阵字写入 Uint8Array 时会用小数下标，像素会被静默丢弃（右列整列消失）。
+  const rightX = Math.round(PAD + colW + GAP)
 
-  const leftName = single ? '当前（满强化）' : '当前'
-  const leftTag = currentTotal === undefined ? '' : `【${currentTotal}综合】`
-  const rightName = '强化满'
-  const rightTag = reinforcedTotal === undefined ? '' : `【${reinforcedTotal}综合】`
   const headerW = (name, tag) => uiWidth(name + tag, k) / S
-  const headerSpan = single
-    ? headerW(leftName, leftTag)
-    : headerW(leftName, leftTag) + GAP + headerW(rightName, rightTag)
+  for (const section of prepared) {
+    const leftName = section.single ? section.singleLabel || '当前（满强化）' : '当前'
+    const leftTag = headerTag(
+      section.currentTotal,
+      section.currentPower,
+      section.currentPowerDirect,
+      section.currentPowerSummon,
+      section.currentScore,
+      section.summonWeight,
+    )
+    const rightName = '强化满'
+    const rightTag = headerTag(
+      section.reinforcedTotal,
+      section.reinforcedPower,
+      section.reinforcedPowerDirect,
+      section.reinforcedPowerSummon,
+      section.reinforcedScore,
+      section.summonWeight,
+    )
+    section.header = { leftName, leftTag, rightName, rightTag }
+    const headerSpan = section.single
+      ? headerW(leftName, leftTag)
+      : headerW(leftName, leftTag) + GAP + headerW(rightName, rightTag)
+    section.labelHeight = section.label ? HEADER_H : 0
+    section.headerSpan = Math.max(headerSpan, section.label ? uiWidth(section.label, k) / S : 0)
+    section.contentHeight = section.labelHeight + HEADER_H + LINE_H * section.rows.length
+  }
 
-  const palette = bracketPalette(pairs)
-  const height1x = PAD * 2 + HEADER_H + LINE_H * rows.length
-  const width1x = Math.ceil(PAD * 2 + Math.max(single ? colW : colW * 2 + GAP, headerSpan))
+  const maxContent = Math.max(...prepared.map((section) => (section.single ? colW : colW * 2 + GAP)), 0)
+  const maxHeader = Math.max(...prepared.map((section) => section.headerSpan), 0)
+  const width1x = Math.ceil(PAD * 2 + Math.max(maxContent, maxHeader))
+  const height1x =
+    PAD * 2 +
+    prepared.reduce((sum, section) => sum + section.contentHeight, 0) +
+    gap * (prepared.length - 1)
 
   // 底层：游戏点阵字（1 倍渲染，最后放大 S 倍）
   const base = { width: width1x, height: height1x, data: new Uint8Array(width1x * height1x * 4).fill(255) }
@@ -367,33 +472,31 @@ export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, sca
     data: new Uint8Array(width1x * height1x * S * S * 4),
   }
 
-  const rightX = PAD + colW + GAP
+  let y = PAD
+  for (const [index, section] of prepared.entries()) {
+    section.top = y
+    if (index > 0) {
+      // 上下两件装备之间画一条浅灰分隔线
+      const lineY = y - Math.ceil(gap / 2)
+      for (let x = PAD; x < width1x - PAD; x++) {
+        const p = (lineY * width1x + x) * 4
+        base.data[p] = 220
+        base.data[p + 1] = 220
+        base.data[p + 2] = 220
+      }
+    }
+    y += section.contentHeight + gap
+  }
+
   const uiBase = (() => {
     const glyph = uiFont().chars['0']
     return glyph ? glyph.dy + glyph.h : uiFont().size * 0.8
   })()
   // 让 UI 文字的基线落在和点阵字一样的基线上（点阵数字底边在 1 倍坐标的 top+10）
   const baselineY = (top) => (top + 10) * S - uiBase * k
-  const headerY = baselineY(PAD + 3)
   // 表头的墨水左边缘要对齐词条的「Lv.」（图集字形带左侧留白，画的时候补回来）
   const inkX = (x, text) => x - Math.round((uiFont().chars[String(text)[0]]?.dx ?? 0) * k)
-  drawUiText(layer, inkX(PAD * S, leftName), headerY, leftName, HEADER_COLOR, k)
-  if (leftTag) {
-    drawUiText(layer, inkX(PAD * S, leftName) + uiWidth(leftName, k) + HEADER_GAP * S, headerY, leftTag, HEADER_COLOR, k)
-  }
-  if (!single) {
-    drawUiText(layer, inkX(rightX * S, rightName), headerY, rightName, HEADER_COLOR, k)
-    if (rightTag) {
-      drawUiText(
-        layer,
-        inkX(rightX * S, rightName) + uiWidth(rightName, k) + HEADER_GAP * S,
-        headerY,
-        rightTag,
-        HEADER_COLOR,
-        k,
-      )
-    }
-  }
+  const palette = bracketPalette(prepared.flatMap((section) => section.pairs))
 
   const drawAffix = (x, y, segs, colors, bracketColor) => {
     let cx = x
@@ -403,21 +506,55 @@ export function renderCompare({ image, pairs, currentTotal, reinforcedTotal, sca
     if (segs.bracket) drawText(base, cx + SEG_GAP, y, segs.bracket, bracketColor, undefined, BRACKET_CHARS)
   }
 
-  rows.forEach((row, index) => {
-    const top = PAD + HEADER_H + index * LINE_H
-    const rowY = baselineY(top)
-    const currentPct = Number(String(row.current.bracket || '').replace(/[^\d.]/g, ''))
-    const currentRule = bracketRule(currentPct)
-    drawAffix(PAD, top, row.current, row.colors, palette.get(currentRule.max) || currentRule.fallback)
-    if (row.currentExtra) drawUiText(layer, (PAD + extraX) * S, rowY, row.currentExtra, EXTRA_COLOR, k)
-
-    const pct = Number(String(row.reinforced.bracket || '').replace(/[^\d.]/g, ''))
-    const rule = bracketRule(pct)
-    if (!single) {
-      drawAffix(rightX, top, row.reinforced, row.colors, palette.get(rule.max) || rule.fallback)
-      if (row.reinforcedExtra) drawUiText(layer, (rightX + extraX) * S, rowY, row.reinforcedExtra, EXTRA_COLOR, k)
+  for (const section of prepared) {
+    if (section.label) {
+      const labelY = baselineY(section.top + 3)
+      drawUiText(layer, inkX(PAD * S, section.label), labelY, section.label, HEADER_COLOR, k)
     }
-  })
+    const headerY = baselineY(section.top + section.labelHeight + 3)
+    drawUiText(layer, inkX(PAD * S, section.header.leftName), headerY, section.header.leftName, HEADER_COLOR, k)
+    if (section.header.leftTag) {
+      drawUiText(
+        layer,
+        inkX(PAD * S, section.header.leftName) + uiWidth(section.header.leftName, k) + HEADER_GAP * S,
+        headerY,
+        section.header.leftTag,
+        HEADER_COLOR,
+        k,
+      )
+    }
+    if (!section.single) {
+      drawUiText(layer, inkX(rightX * S, section.header.rightName), headerY, section.header.rightName, HEADER_COLOR, k)
+      if (section.header.rightTag) {
+        drawUiText(
+          layer,
+          inkX(rightX * S, section.header.rightName) + uiWidth(section.header.rightName, k) + HEADER_GAP * S,
+          headerY,
+          section.header.rightTag,
+          HEADER_COLOR,
+          k,
+        )
+      }
+    }
+
+    section.rows.forEach((row, index) => {
+      const top = section.top + section.labelHeight + HEADER_H + index * LINE_H
+      const rowY = baselineY(top)
+      const currentPct = Number(String(row.current.bracket || '').replace(/[^\d.]/g, ''))
+      const currentRule = bracketRule(currentPct)
+      drawAffix(PAD, top, row.current, row.colors, palette.get(currentRule.max) || currentRule.fallback)
+      if (row.currentExtra) drawUiText(layer, (PAD + extraX) * S, rowY, row.currentExtra, EXTRA_COLOR, k)
+
+      if (!section.single) {
+        const pct = Number(String(row.reinforced.bracket || '').replace(/[^\d.]/g, ''))
+        const rule = bracketRule(pct)
+        drawAffix(rightX, top, row.reinforced, row.colors, palette.get(rule.max) || rule.fallback)
+        if (row.reinforcedExtra) {
+          drawUiText(layer, (rightX + extraX) * S, rowY, row.reinforcedExtra, EXTRA_COLOR, k)
+        }
+      }
+    })
+  }
 
   return encodePng(compose(base, layer, S))
 }

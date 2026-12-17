@@ -9,13 +9,17 @@ import { analyze } from '../components/Analyzer.js'
 import { normalizeName } from '../components/Affix.js'
 import { loadReinforce, pickDungeon, resolveGrowth, reinforceAffixes } from '../components/Reinforce.js'
 import { decodeAny } from '../components/ImagePrep.js'
-import { renderCompare } from '../components/ImageRender.js'
+import { renderCompareSections } from '../components/ImageRender.js'
+import { ensurePanel, loadPanel, loadPowerConfig, powerOf, toPowerLines } from '../components/Power.js'
+import { formatPanelReport, recognizePanel, writePanelRecord } from '../components/Panel.js'
 
 /* ================================================================== *
  * 指令表
  *
  * 所有指令都在这里：正则、处理函数、说明。
- * 只有一条：综合计算（识别词条 + 按权重求和，并给出强化满对比）。
+ *   综合计算 / 战力计算：识别词条 + 按权重求和，并同时给出战力（同一功能，两个指令别名）。
+ *   记录面板：识别角色面板截图（能力值詳細資訊 + 額外詳細資訊），写入面板记录表。
+ *   更新面板：目前只预留指令。
  * 格式参照 my-plugin：可选的 / 或 # 前缀。
  * 指令后面可以带副本名，例如「#综合计算 伊卡洛斯」，用于估算强化满数值。
  * ================================================================== */
@@ -23,17 +27,39 @@ import { renderCompare } from '../components/ImageRender.js'
 const COMMANDS = [
   {
     title: '综合计算',
-    desc: '识别词条并按权重求和，得出装备综合数值',
+    desc: '识别词条并按权重求和，同时显示综合数值与装备提供的战斗力',
     fnc: 'score',
     reg: /^(?:\/|#)?综合计算(?:\s+\S.*)?$/,
   },
+  {
+    title: '战力计算',
+    desc: '与「综合计算」相同（保留的指令别名）',
+    fnc: 'score',
+    reg: /^(?:\/|#)?战力计算(?:\s+\S.*)?$/,
+  },
+  {
+    title: '记录面板',
+    desc: '识别角色面板截图，写入面板记录表（战斗力 / 属性 / 额外详细资讯）',
+    fnc: 'recordPanel',
+    reg: /^(?:\/|#)?记录面板(?:\s+\S.*)?$/,
+  },
+  {
+    title: '更新面板',
+    desc: '（预留）更新角色面板记录表',
+    fnc: 'updatePanel',
+    reg: /^(?:\/|#)?更新面板(?:\s+\S.*)?$/,
+  },
 ]
 
+/** 综合计算 / 战力计算 是同一条指令的两种写法，副本名解析要同时认 */
+const CALC_KEYWORDS = ['综合计算', '战力计算']
+
 /** 从指令后面取出副本名（没有就返回空串） */
-function dungeonHint(msg, keyword) {
+function dungeonHint(msg, keywords = CALC_KEYWORDS) {
+  const list = Array.isArray(keywords) ? keywords : [keywords]
   const match = String(msg || '')
     .trim()
-    .match(new RegExp(`^(?:\\/|#)?${keyword}\\s+(.+)$`))
+    .match(new RegExp(`^(?:\\/|#)?(?:${list.join('|')})\\s+(.+)$`))
   return match ? match[1].trim() : ''
 }
 
@@ -42,13 +68,13 @@ const MAX_CHUNKS = 3
 
 /** 配了副本但没匹配上时给一句提示 */
 const NO_DUNGEON_TIP =
-  '提示：没匹配到副本，可在指令后带副本名（如「#综合计算 伊卡洛斯」），或在 config/reinforce.yaml 里配 defaultDungeon。'
+  '提示：没匹配到副本，可在指令后带副本名（如「#综合计算 伊卡洛斯」或「#战力计算 伊卡洛斯」），或在 config/reinforce.yaml 里配 defaultDungeon。'
 
 export class GameOcr extends plugin {
   constructor() {
     super({
       name: 'my-plugin-latale-ocr',
-      dsc: '装备截图识别：词条 / 综合数值',
+      dsc: '装备/角色面板截图识别：词条 / 综合数值 / 战力计算 / 记录面板',
       event: 'message',
       priority: 3000,
       // log: false —— 正常处理不刷屏，只有出错才写日志
@@ -67,7 +93,11 @@ export class GameOcr extends plugin {
     const images = await this.collectImages(e)
     if (!images.length) {
       return this.reply(
-        ['没有找到图片。', '', '用法：发送装备截图并附上「#综合计算」，或引用一张图片再发命令。'].join('\n'),
+        [
+          '没有找到图片。',
+          '',
+          '用法：发送装备截图并附上「#综合计算」或「#战力计算」，或引用一张图片再发命令。',
+        ].join('\n'),
       )
     }
 
@@ -83,70 +113,179 @@ export class GameOcr extends plugin {
         return this.reply('没有识别到 Lv. 开头的词条行，无法计算。')
       }
 
+      // 左右对比布局：左边查看的装备、右边身上的装备分别算一段；普通截图只有一件
+      const sides = []
+      if (analysis.comparison?.left?.affixes?.length) {
+        sides.push({ ...analysis.comparison.left, label: '【目标装备】' })
+      }
+      if (analysis.comparison?.right?.affixes?.length) {
+        sides.push({ ...analysis.comparison.right, label: '【身上装备】' })
+      }
+      if (!sides.length) {
+        sides.push({
+          affixes: analysis.affixes,
+          title: analysis.title || '',
+          glyphLines: analysis.glyph?.lines || [],
+        })
+      }
+
       const weights = loadWeights()
-      const result = scoreAffixes(analysis.affixes, weights)
-
+      const ratingSummonWeight = Config.ratingSummonWeight()
+      // 战力属性表 / 面板；读取失败时降级为只返回综合数值
+      let powerContext = null
+      try {
+        const powerConfig = loadPowerConfig()
+        const panel = loadPanel()
+        powerContext = { powerConfig, panel }
+      } catch (err) {
+        logger?.warn?.(`[latale-ocr] 战力表读取失败，本次只返回综合数值：${err?.message || err}`)
+      }
       const rule = loadReinforce()
-      const dungeon = pickDungeon(rule, {
-        hint: dungeonHint(e.msg, '综合计算'),
-        title: analysis.title || '',
-      })
+      const ctx = { weights, powerContext, rule, hint: dungeonHint(e.msg), ratingSummonWeight }
 
-      if (!dungeon) {
-        const lines = result.items.map(affixLine)
-        const tail = rule.dungeons.length ? ['', NO_DUNGEON_TIP] : []
-        return this.replyChunks(
-          [`识别到 ${result.count} 条词条，综合数值：${result.total}`, '', ...lines, ...tail].join('\n'),
-        )
+      const sections = []
+      for (const side of sides) sections.push(await this.buildEquipmentSection(side, ctx))
+
+      // 图片模式：所有装备区块一起渲染，共用同一套列宽，上下多件装备左对齐
+      const renderSections = sections.map((section) => section.render)
+      if (cfg.output?.image !== false && global.segment?.image && renderSections.every(Boolean)) {
+        try {
+          const image = await decodeAny(buffer)
+          if (image) {
+            const png = renderCompareSections({
+              image,
+              sections: renderSections,
+              scale: cfg.output?.imageScale ?? 2,
+            })
+            if (png) return this.reply(global.segment.image(png))
+          }
+        } catch (err) {
+          logger?.warn?.(`[latale-ocr] 生成对比图失败：${err?.message || err}`)
+        }
       }
 
-      const target = resolveGrowth(dungeon, analysis.title || '')
-      const full = reinforceAffixes(analysis.affixes, target)
-      const fullResult = scoreAffixes(full.affixes, weights)
+      const texts = sections.map((section) => section.text)
+      if (sections.some((section) => section.noDungeon) && rule.dungeons.length) texts.push(NO_DUNGEON_TIP)
+      return this.replyChunks(texts.join('\n\n'))
+    } catch (err) {
+      logger?.error(`[latale-ocr] 综合/战力计算出错：${err?.stack || err}`)
+      return this.reply(`计算失败：${err?.message || err}`)
+    }
+  }
 
-      // 所有词条都已经满级：不用再做「当前 / 强化满」两列对比
-      const maxed = analysis.affixes.every((item) => (Number(item.level) || 0) >= full.maxLevel)
+  /**
+   * 计算一件装备：当前综合/战力，按需再算强化满。
+   * @param {{affixes:object[], title?:string, glyphLines?:object[]}} side
+   * @param {{weights:object,powerContext:object|null,rule:object,hint:string}} ctx
+   * @returns {Promise<{render:object|null, text:string, noDungeon:boolean}>}
+   */
+  async buildEquipmentSection(side, ctx) {
+    const { weights, powerContext, rule, hint, ratingSummonWeight } = ctx
+    const { affixes } = side
+    const title = side.title || ''
+    const label = side.label || ''
+    const withLabel = (text) => (label ? `${label}\n${text}` : text)
+    const result = scoreAffixes(affixes, weights)
+    const powerFor = (list) =>
+      powerContext
+        ? powerOf(
+            toPowerLines(list, powerContext.powerConfig),
+            powerContext.powerConfig,
+            powerContext.panel,
+            { summonWeight: ratingSummonWeight },
+          )
+        : null
+    const currentPower = powerFor(affixes)
+    const sideAnalysis = { affixes, glyph: { lines: side.glyphLines || [] }, title }
+    const formula = (item) => (item.counted ? formulaText(item) : '无数值')
+    const currentExtras = result.items.map((item, index) =>
+      withPowerPrefix(formula(item), currentPower?.rows?.[index], Boolean(currentPower)),
+    )
+    const currentBody = result.items.map((item, index) =>
+      affixLine(item, index, currentPower?.rows?.[index], Boolean(currentPower)),
+    )
 
-      // 计算明细：数值×权重=贡献
-      const formula = (item) => (item.counted ? formulaText(item) : '无数值')
-      const extras = {
-        current: result.items.map(formula),
-        reinforced: fullResult.items.map(formula),
-      }
-      const png =
-        cfg.output?.image === false
-          ? null
-          : await this.renderPairs(
-              buffer,
-              analysis,
-              full,
-              {
-                currentTotal: result.total,
-                reinforcedTotal: maxed ? undefined : fullResult.total,
-              },
-              extras,
-              maxed,
-            )
-      if (png && global.segment?.image) return this.reply(global.segment.image(png))
-
-      const currentBody = result.items.map(affixLine)
-      const fullBody = fullResult.items.map(affixLine)
-
-      if (maxed) {
-        return this.replyChunks(
+    const dungeon = pickDungeon(rule, { hint, title })
+    if (!dungeon) {
+      const pairs = this.buildPairs(sideAnalysis, { affixes, maxLevel: 0 }, { current: currentExtras, reinforced: [] })
+      return {
+        render: pairs
+          ? {
+              pairs,
+              label,
+              currentTotal: result.total,
+              currentPower: currentPower?.total,
+              currentPowerDirect: currentPower?.direct,
+              currentPowerSummon: currentPower?.summon,
+              currentScore: currentPower?.score,
+              summonWeight: ratingSummonWeight,
+              single: true,
+              singleLabel: '当前',
+            }
+          : null,
+        noDungeon: true,
+        text: withLabel(
           [
-            `识别到 ${result.count} 条词条（${target.name}${target.label ? ` · ${target.label}` : ''} · 已满级 Lv.${full.maxLevel}）`,
-            `综合数值：${result.total}`,
+            `识别到 ${result.count} 条词条，综合数值：${result.total}${powerSummary(currentPower)}`,
             '',
             ...currentBody,
           ].join('\n'),
-        )
+        ),
       }
+    }
 
-      return this.replyChunks(
+    const target = resolveGrowth(dungeon, title)
+    const full = reinforceAffixes(affixes, target)
+    const fullResult = scoreAffixes(full.affixes, weights)
+    const maxed = affixes.every((item) => (Number(item.level) || 0) >= full.maxLevel)
+    const fullPower = maxed ? currentPower : powerFor(full.affixes)
+    const extras = {
+      current: currentExtras,
+      reinforced: fullResult.items.map((item, index) =>
+        withPowerPrefix(formula(item), fullPower?.rows?.[index], Boolean(fullPower)),
+      ),
+    }
+    const totals = {
+      currentTotal: result.total,
+      reinforcedTotal: maxed ? undefined : fullResult.total,
+      currentPower: currentPower?.total,
+      currentPowerDirect: currentPower?.direct,
+      currentPowerSummon: currentPower?.summon,
+      currentScore: currentPower?.score,
+      reinforcedPower: maxed ? undefined : fullPower?.total,
+      reinforcedPowerDirect: maxed ? undefined : fullPower?.direct,
+      reinforcedPowerSummon: maxed ? undefined : fullPower?.summon,
+      reinforcedScore: maxed ? undefined : fullPower?.score,
+      summonWeight: ratingSummonWeight,
+    }
+    const pairs = this.buildPairs(sideAnalysis, full, extras)
+    const render = pairs ? { pairs, label, ...totals, single: maxed } : null
+    const fullBody = fullResult.items.map((item, index) =>
+      affixLine(item, index, fullPower?.rows?.[index], Boolean(fullPower)),
+    )
+
+    if (maxed) {
+      return {
+        render,
+        noDungeon: false,
+        text: withLabel(
+          [
+            `识别到 ${result.count} 条词条（${target.name}${target.label ? ` · ${target.label}` : ''} · 已满级 Lv.${full.maxLevel}）`,
+            `综合数值：${result.total}${powerSummary(currentPower)}`,
+            '',
+            ...currentBody,
+          ].join('\n'),
+        ),
+      }
+    }
+
+    return {
+      render,
+      noDungeon: false,
+      text: withLabel(
         [
           `识别到 ${result.count} 条词条（${target.name}${target.label ? ` · ${target.label}` : ''} · 满级 Lv.${full.maxLevel}）`,
-          `综合数值：当前 ${result.total} → 强化满 ${fullResult.total}`,
+          `综合数值：当前 ${result.total}${powerSummary(currentPower)} → 强化满 ${fullResult.total}${powerSummary(fullPower)}`,
           '',
           '当前：',
           ...currentBody,
@@ -154,10 +293,79 @@ export class GameOcr extends plugin {
           '强化满：',
           ...fullBody,
         ].join('\n'),
+      ),
+    }
+  }
+
+  /* ================================================================ *
+   * 记录面板：识别角色面板截图 → 写入 config/panel.yaml
+   *
+   * 识别逻辑在 components/Panel.js：用字形库读固定布局的两块面板
+   * （能力值詳細資訊 / 額外詳細資訊），字段与取值规则按 面板.yaml：
+   *   - 直接攻击 / 召唤攻击 / 命中率 / 贯穿力：两列取较大；
+   *   - 力量 / 魔力 / ... / 属性力 / 怪物伤害：基础值 + 百分比；
+   *   - 武器攻击力：两段范围分别取平均；
+   *   - 暴击伤害 / 最小 / 最大 / 增加固定伤害：物理、魔法两组取较大那组；
+   *   - 怪物支配力：两个数字分别是小怪支配力 / BOSS支配力。
+   *
+   * 写回时先完整写入 data/panel-record.yaml（记录表，本次没识别到的保留原值），
+   * 再由记录表更新 config/panel.yaml 的 power / stats / attributes，供 #战力计算
+   * 使用；表攻取武器攻击力 / 属性力中数值较大的那个，weights 等其它内容保持不变。
+   * ================================================================ */
+
+  async recordPanel(e) {
+    const cfg = Config.get()
+    if (!cfg.enable) return false
+
+    const images = await this.collectImages(e)
+    if (!images.length) {
+      return this.reply(
+        ['没有找到图片。', '', '用法：发送角色面板截图并附上「#记录面板」，或引用一张图片再发命令。'].join('\n'),
+      )
+    }
+
+    try {
+      const { buffer } = await this.loadImage(images[0])
+      const result = await this.withTimeout(
+        () => recognizePanel(buffer, cfg),
+        Number(cfg.timeout || 60000),
+      )
+
+      if (!result.count) {
+        return this.reply(
+          result.error
+            ? `没有识别到角色面板：${result.error}`
+            : '没有识别到角色面板，请确认截图包含「能力值詳細資訊」/「額外詳細資訊」面板。',
+        )
+      }
+
+      const saved = writePanelRecord(result, Config.panelFile(), Config.panelRecordFile())
+      return this.replyChunks(formatPanelReport(result, saved))
+    } catch (err) {
+      logger?.error(`[latale-ocr] 记录面板出错：${err?.stack || err}`)
+      return this.reply(`记录失败：${err?.message || err}`)
+    }
+  }
+
+  async updatePanel(e) {
+    if (!Config.get().enable) return false
+    return this.panelPlaceholder('更新面板')
+  }
+
+  async panelPlaceholder(title) {
+    if (!Config.get().enable) return false
+    try {
+      const file = ensurePanel()
+      return this.reply(
+        [
+          `「${title}」指令目前仍为预留，暂未实现单独的自动更新流程。`,
+          `面板记录表：${file}`,
+          '要更新面板，请发送角色面板截图并附上「#记录面板」；识别到的字段会写入这张表。',
+        ].join('\n'),
       )
     } catch (err) {
-      logger?.error(`[latale-ocr] 综合计算出错：${err?.stack || err}`)
-      return this.reply(`计算失败：${err?.message || err}`)
+      logger?.error(`[latale-ocr] ${title}出错：${err?.stack || err}`)
+      return this.reply(`${title}失败：${err?.message || err}`)
     }
   }
 
@@ -166,46 +374,35 @@ export class GameOcr extends plugin {
    * ================================================================ */
 
   /**
-   * 把「当前 / 强化满」画成一张对比图
-   * 两列都用同一套点阵字重绘，字距统一；没有字形数据或失败时返回 null，由调用方退回文本。
-   * totals 传了 currentTotal / reinforcedTotal 时，会写进两列表头的括号里。
+   * 组装「当前 / 强化满」两列的词条对；没有字形数据时返回 null（由调用方退回文字）。
    */
-  async renderPairs(buffer, analysis, full, totals = {}, extras = {}, single = false) {
-    try {
-      const lines = analysis.glyph?.lines
-      if (!lines?.length) return null
-      const image = await decodeAny(buffer)
-      if (!image) return null
+  buildPairs(analysis, full, extras = {}) {
+    const lines = analysis.glyph?.lines
+    if (!lines?.length) return null
 
-      // 词条列表和字形行按顺序对应；优先按「数值」精确匹配，匹配不到再用顺序
-      const lvLines = lines.filter((line) => /Lv\.[\d]/.test(line.text))
-      const normalize = (text) => String(text).replace(/％/g, '%').replace(/\s/g, '')
-      const pickLine = (item, index) => {
-        const want = normalize(item.value || '')
-        if (want.length > 1) {
-          const hit = lvLines.find((line) => normalize(line.text).includes(want))
-          if (hit) return hit
-        }
-        return lvLines[index] || null
+    // 词条列表和字形行按顺序对应；优先按「数值」精确匹配，匹配不到再用顺序
+    const lvLines = lines.filter((line) => /Lv\.[\d]/.test(line.text))
+    const normalize = (text) => String(text).replace(/％/g, '%').replace(/\s/g, '')
+    const pickLine = (item, index) => {
+      const want = normalize(item.value || '')
+      if (want.length > 1) {
+        const hit = lvLines.find((line) => normalize(line.text).includes(want))
+        if (hit) return hit
       }
-
-      const pairs = analysis.affixes.map((item, index) => {
-        const reinforced = full.affixes[index]
-        return {
-          line: pickLine(item, index),
-          current: item.text,
-          reinforced: reinforced.text,
-          currentExtra: extras.current?.[index] || '',
-          reinforcedExtra: extras.reinforced?.[index] || '',
-          bracketValue: reinforced.bracket?.value ?? null,
-        }
-      })
-
-      return renderCompare({ image, pairs, single, scale: Config.get().output?.imageScale ?? 2, ...totals })
-    } catch (err) {
-      logger?.warn?.(`[latale-ocr] 生成对比图失败：${err?.message || err}`)
-      return null
+      return lvLines[index] || null
     }
+
+    return analysis.affixes.map((item, index) => {
+      const reinforced = full.affixes[index] || item
+      return {
+        line: pickLine(item, index),
+        current: item.text,
+        reinforced: reinforced.text,
+        currentExtra: extras.current?.[index] || '',
+        reinforcedExtra: extras.reinforced?.[index] || '',
+        bracketValue: reinforced.bracket?.value ?? null,
+      }
+    })
   }
 
   /** 按长度分条发送，避免超长消息被平台截断 */
@@ -412,10 +609,10 @@ function formulaText(item) {
   return `${item.value}${item.op === 'div' ? '÷' : '×'}${item.weight}=${item.contribution}`
 }
 
-/** 输出行：词条 + 可选算式 */
-function affixLine(item, index) {
-  const formula = formulaText(item)
-  return `${index + 1}. ${item.text}${formula ? `   ${formula}` : ''}`
+/** 输出行：词条 + 可选算式（算式前带该词条提供的综合 / 直接 / 召唤战力） */
+function affixLine(item, index, powerRow, hasPower = false) {
+  const extra = withPowerPrefix(formulaText(item), powerRow, hasPower)
+  return `${index + 1}. ${item.text}${extra ? `   ${extra}` : ''}`
 }
 
 /** 综合数值 = Σ(词条数值 × 权重) 或 Σ(词条数值 ÷ 除数) */
@@ -440,6 +637,50 @@ function scoreAffixes(affixes, weights) {
   }
 
   return { items, total, scored, count: affixes.length }
+}
+
+/** 战力数字：保留 1 位小数，整数不显示 .0 */
+function powerNumber(value, empty = '—') {
+  if (!Number.isFinite(value)) return empty
+  const rounded = Math.round(value * 10) / 10
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+}
+
+/** 评分数字：保留最多 2 位小数，整数/末尾 0 不显示 */
+function scoreNumber(value, empty = '—') {
+  if (!Number.isFinite(value)) return empty
+  return String(Math.round(value * 100) / 100)
+}
+
+/** 汇总里的战力括号，例如（317680战力 230000直接 280000召唤 123.4评分）；没有战力结果时返回空串 */
+function powerSummary(power) {
+  if (!power) return ''
+  const parts = []
+  if (Number.isFinite(power.total)) parts.push(`${powerNumber(power.total)}战力`)
+  if (Number.isFinite(power.direct)) parts.push(`${powerNumber(power.direct)}直接`)
+  if (Number.isFinite(power.summon)) parts.push(`${powerNumber(power.summon)}召唤`)
+  if (Number.isFinite(power.score)) parts.push(`${scoreNumber(power.score)}评分`)
+  return parts.length ? `（${parts.join(' ')}）` : ''
+}
+
+/**
+ * 在综合算式前加「（X战力 Y直接 Z召唤）」
+ * - 战力表读取失败（hasPower = false）时保持原算式；
+ * - 词条没有战力（三项都未计入 / 都为 0）时不显示，只保留综合算式，
+ *   和综合数值里「权重为 0 不显示算式」的处理一致。
+ */
+function withPowerPrefix(formula, powerRow, hasPower = false) {
+  if (!hasPower) return formula
+  const total = Number.isFinite(powerRow?.power) ? powerRow.power : null
+  const direct = Number.isFinite(powerRow?.powerDirect) ? powerRow.powerDirect : null
+  const summon = Number.isFinite(powerRow?.powerSummon) ? powerRow.powerSummon : null
+  if (![total, direct, summon].some((value) => value !== null && value !== 0)) return formula
+  const parts = []
+  if (total !== null) parts.push(`${powerNumber(total)}战力`)
+  if (direct !== null) parts.push(`${powerNumber(direct)}直接`)
+  if (summon !== null) parts.push(`${powerNumber(summon)}召唤`)
+  if (Number.isFinite(powerRow?.score)) parts.push(`${scoreNumber(powerRow.score)}评分`)
+  return `（${parts.join(' ')}）${formula}`
 }
 
 async function exists(file) {

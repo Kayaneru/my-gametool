@@ -2,4 +2,6 @@ node_modules/
 config/config.yaml
 config/weights.yaml
 config/reinforce.yaml
+config/panel.yaml
+data/
 dataset/

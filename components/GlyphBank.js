@@ -510,7 +510,10 @@ export function decodeImage(image, banks, options = {}) {
       splitBands.push([y0, y1])
       continue
     }
-    const weak = Math.max(1, Math.round(width * 0.02))
+    // 裁切区域时按区域宽度算「弱墨迹行」，不能用整张宽图的宽度：
+    // 否则窄面板（左右对比里的单侧）首行只有几个像素的字会被当成空白切掉。
+    const bandWidth = crop ? crop.x1 - crop.x0 + 1 : width
+    const weak = Math.max(1, Math.round(bandWidth * 0.02))
     let partStart = -1
     for (let y = y0; y <= y1; y++) {
       const weakRow = rowInk[y] <= weak

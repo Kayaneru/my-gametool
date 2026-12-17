@@ -1,7 +1,7 @@
 {
   "name": "my-plugin-latale-ocr",
-  "version": "3.3.1",
-  "description": "Yunzai 装备截图识别插件（繁体中文 + 英文 / 数字 / 符号，离线）",
+  "version": "3.14.3",
+  "description": "Yunzai 装备/角色面板截图识别插件：综合计算（含评分、综合/直接/召唤战力、左右对比）/ 记录面板（繁体中文 + 英文 / 数字 / 符号，离线）",
   "type": "module",
   "main": "index.js",
   "module": "index.js",

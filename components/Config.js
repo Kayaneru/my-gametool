@@ -17,7 +17,7 @@ const defaultConfig = {
   },
   output: {
     maxChars: 800,
-    // 是否把「当前 / 强化满」的对比结果画成图片发送；false 则用文字
+    // 是否把「当前 / 强化满」的对比结果画成图片发送；默认 true（优先发图片），false 只发文字
     image: true,
     // 出图放大倍数（整数，1 = 原始点阵大小）
     imageScale: 2,
@@ -44,7 +44,7 @@ const defaultConfig = {
     percentLimit: 100,
     dualPass: true,
     fusion: true,
-    // 左右对比布局时只看哪一侧：left / right / both
+    // analyze() 默认返回哪一侧：left / right / both（综合/战力命令会同时处理左右两侧）
     compareSide: 'left',
     // 同一块面板里 Lv. 行左边缘的允许偏差（像素），超过就算另一块面板
     compareGap: 24,
@@ -52,6 +52,20 @@ const defaultConfig = {
   score: {
     // 权重表路径；表里的 default 就是默认权重，不再在 config.yaml 里重复配置
     weights: 'config/weights.yaml',
+  },
+  rating: {
+    // 「评分」里召唤攻击评分的权重（0-1）；直接攻击评分权重 = 1 - 该值
+    summonWeight: 0.5,
+  },
+  power: {
+    // 战力计算的属性表（属性别名 + 换算系数）
+    attributes: 'config/power.yaml',
+    // 角色面板记录表（#记录面板 识别并写入；#战力计算 读取）
+    panel: 'config/panel.yaml',
+    // 完整的面板识别记录表（#记录面板 先写入这里，再写入 panel）
+    record: 'data/panel-record.yaml',
+    // 属性校准页最近一次填写的输入（锅巴配置页自动保存，只保留最新一份）
+    calibration: 'data/calibration.yaml',
   },
 }
 
@@ -112,9 +126,44 @@ class Config {
     return path.isAbsolute(target) ? target : path.resolve(rootPath, target)
   }
 
+  /** 配置文件自身路径 */
+  configFile() {
+    return this.file
+  }
+
+  /** 评分里召唤攻击评分的权重（0-1，非法值回落到 0.5） */
+  ratingSummonWeight() {
+    const raw = Number(this.get().rating?.summonWeight)
+    return Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5
+  }
+
   /** 权重表路径（配置里写相对路径时按插件根目录解析） */
   weightsFile() {
     const raw = this.get().score?.weights || 'config/weights.yaml'
+    return path.isAbsolute(raw) ? raw : path.resolve(pluginRoot, raw)
+  }
+
+  /** 战力属性表路径（配置里写相对路径时按插件根目录解析） */
+  powerFile() {
+    const raw = this.get().power?.attributes || 'config/power.yaml'
+    return path.isAbsolute(raw) ? raw : path.resolve(pluginRoot, raw)
+  }
+
+  /** 面板记录表路径（配置里写相对路径时按插件根目录解析） */
+  panelFile() {
+    const raw = this.get().power?.panel || 'config/panel.yaml'
+    return path.isAbsolute(raw) ? raw : path.resolve(pluginRoot, raw)
+  }
+
+  /** 完整面板记录表路径（#记录面板 先写入这里） */
+  panelRecordFile() {
+    const raw = this.get().power?.record || 'data/panel-record.yaml'
+    return path.isAbsolute(raw) ? raw : path.resolve(pluginRoot, raw)
+  }
+
+  /** 属性校准页最近一次填写的输入路径（锅巴配置页自动保存） */
+  calibrationFile() {
+    const raw = this.get().power?.calibration || 'data/calibration.yaml'
     return path.isAbsolute(raw) ? raw : path.resolve(pluginRoot, raw)
   }
 }
